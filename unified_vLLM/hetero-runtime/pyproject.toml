@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hetero-runtime"
+version = "0.1.0"
+description = "Single-host accelerator discovery and isolated inference engine lifecycle"
+requires-python = ">=3.10"
+dependencies = ["PyYAML>=6,<7", "httpx>=0.28,<1"]
+
+# The sources sit next to this file. The directory name is not a valid module name, so they are
+# installed under the import name hetero_runtime.
+[tool.setuptools]
+packages = ["hetero_runtime"]
+
+[tool.setuptools.package-dir]
+hetero_runtime = "."

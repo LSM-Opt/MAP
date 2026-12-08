@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "unified-vllm"
+version = "0.1.0"
+description = "Single-host heterogeneous LLM serving integration"
+requires-python = ">=3.10"
+dependencies = [
+  "hetero-runtime==0.1.0", "hetero-scheduler==0.1.0", "anyio>=4,<5",
+  "httpx>=0.28,<1", "fastapi>=0.115,<1", "uvicorn>=0.30,<1",
+]
+
+[project.scripts]
+unified_vllm = "unified_vLLM.cli:main"
+
+# Only the product package. The two directories inside it are separate distributions with their own
+# pyproject.toml (see requirements.txt).
+[tool.setuptools]
+packages = ["unified_vLLM"]

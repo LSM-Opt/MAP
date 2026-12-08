@@ -1,0 +1,325 @@
+"""Initialization rules shared by Offline and Online. There is no automatic relocation or fallback
+execution.
+"""
+
+from dataclasses import asdict, dataclass
+import json
+import logging
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from .config import AUTO, DeviceRequest, Profile, default_config, load_profile, load_runtimes
+from .devices import VENDORS, Device, Inventory, discover_devices, map_devices
+from .errors import (ConfigurationError, DeviceNotFoundError, RuntimeMissingError,
+                     UnsupportedConfigurationError)
+from .processes import child_environment, free_port
+
+logger = logging.getLogger(__name__)
+
+# The NVML path of these versions converts each CUDA_VISIBLE_DEVICES entry with int()
+# (device_id_to_physical_device_id in vllm/platforms/interface.py, checked in the 0.11.2 and 0.13.0
+# sources).
+# A UUID fails during startup, so an index is passed and it is verified separately that the index is
+# the intended UUID.
+NVIDIA_NUMERIC_MASK = {"0.11.2", "0.13.0"}
+# 0.13.0 is the version of the measurement environment on PC2 (H100+A100).
+NVIDIA_VERSIONS = NVIDIA_NUMERIC_MASK | {"0.27.1", "0.28.0"}
+NVIDIA_PD_VERSIONS = {"0.28.0"}
+# The (vllm, vllm-rbln) pair confirmed in the PC3 measurements. Each Rebellions SDK release pins a
+# different vLLM, so other pairs are not blocked and only get an unverified warning.
+REBELLIONS_VERIFIED = {("0.13.0", "0.10.1")}
+# Configuration file that optimum-rbln stores in the compiled artifact directory.
+RBLN_CONFIG_FILE = "rbln_config.json"
+
+
+@dataclass
+class EngineSpec:
+    logical: str
+    device: Device
+    python: str
+    model: str
+    engine_args: dict
+    env: dict
+    role: str = "full"
+
+
+@dataclass
+class Plan:
+    model: str
+    profile: Profile
+    inventory: Inventory
+    engines: list[EngineSpec]
+
+    def to_dict(self):
+        return asdict(self)
+
+
+def inspect_runtime(python, vendor, pd):
+    packages = ["vllm"]
+    if vendor == "mobilint":
+        packages += ["vllm-mblt"]
+    if vendor == "rebellions":
+        packages += ["vllm-rbln", "optimum-rbln", "rebel-compiler"]
+    if pd:
+        packages += ["nixl"]
+    script = "import importlib.metadata as m,json; print(json.dumps({p:m.version(p) for p in " + repr(packages) + "}))"
+    # The Rebellions engine starts with the user site disabled (rebellions_engine). The check uses
+    # the same condition.
+    command = [python, "-s", "-c", script] if vendor == "rebellions" else [python, "-c", script]
+    try:
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30, check=True)
+        versions = json.loads(result.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        detail = getattr(exc, "stderr", None) or str(exc)
+        raise RuntimeMissingError(f"런타임 검사 실패 ({python}): {detail}", stage="runtime",
+                                  action=f"해당 Python에 {', '.join(packages)}를 설치하거나, `unified_vllm setup`으로 "
+                                         f"설치된 환경을 찾아 RUNTIMES.{vendor}.python에 적으세요.") from exc
+    nvidia_versions = NVIDIA_PD_VERSIONS if pd else NVIDIA_VERSIONS
+    if vendor == "nvidia" and versions["vllm"] not in nvidia_versions:
+        raise UnsupportedConfigurationError(f"NVIDIA 지원 버전은 {sorted(nvidia_versions)}입니다: {versions}",
+                                             stage="runtime", action="프로파일에 맞는 지원 버전의 vLLM 환경을 지정하세요.")
+    if vendor == "mobilint" and versions["vllm"] != "0.11.2":
+        raise UnsupportedConfigurationError(f"현재 공식 vllm-mblt 기준은 vLLM 0.11.2입니다: {versions}",
+                                             stage="runtime", action="vLLM 0.11.2와 vllm-mblt가 설치된 Python 환경을 지정하세요.")
+    if vendor == "rebellions" and (versions["vllm"], versions["vllm-rbln"]) not in REBELLIONS_VERIFIED:
+        logger.warning("Rebellions 런타임 조합이 실측 검증 범위 %s 밖입니다: %s",
+                       sorted(REBELLIONS_VERIFIED), versions)
+    logger.info("runtime python=%s versions=%s", python, versions)
+    return versions
+
+
+def read_rbln_config(model):
+    """Reads the fixed run shape (batch, length, KV block) of a compiled artifact. Nothing is
+    compiled.
+    """
+    path = Path(model) / RBLN_CONFIG_FILE
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise UnsupportedConfigurationError(
+            f"Rebellions 컴파일 산출물을 읽을 수 없습니다: {path}: {exc}", stage="model_compatibility",
+            action="RUNTIMES.rebellions.models에 원본 모델명: optimum-rbln 컴파일 디렉터리를 지정하세요.",
+        ) from exc
+    if not isinstance(data, dict):
+        raise UnsupportedConfigurationError(f"{path}의 최상위가 매핑이 아닙니다.", stage="model_compatibility")
+    return data
+
+
+def rbln_board_count(compiled):
+    """Number of boards a compiled artifact needs for one engine. RSD is fixed at compile time.
+
+    It reads _compile_cfgs[].tensor_parallel_size in rbln_config.json (the same criterion as the
+    validation code used in the PC3 measurements).
+    """
+    sizes = [cfg.get("tensor_parallel_size") for cfg in compiled.get("_compile_cfgs") or [] if isinstance(cfg, dict)]
+    return max([size for size in sizes if type(size) is int and size > 0], default=1)
+
+
+def rebellions_engine(device, model, args):
+    """Pins one optimum-path engine to one board. It follows the startup environment verified on
+    PC3.
+    """
+    compiled = read_rbln_config(model)
+    boards = rbln_board_count(compiled)
+    if boards != 1:
+        raise UnsupportedConfigurationError(
+            f"보드 {boards}장을 한 엔진으로 묶는 RSD 산출물은 아직 지원하지 않습니다: {model}",
+            stage="model_compatibility", action="보드 한 장용으로 컴파일한 산출물을 지정하세요.")
+    # The compiled shape is the limit. The user may only make it smaller.
+    for option, key in (("max_num_seqs", "batch_size"), ("max_model_len", "max_seq_len")):
+        limit = compiled.get(key)
+        if type(limit) is not int or limit <= 0:
+            continue
+        if option in args and (type(args[option]) is not int or args[option] > limit):
+            raise ConfigurationError(
+                f"{option}={args[option]}은 컴파일된 {key}={limit}보다 클 수 없습니다: {model}", stage="config",
+                action="값을 줄이거나 더 큰 형상으로 다시 컴파일한 산출물을 지정하세요.")
+        args.setdefault(option, limit)
+    if type(compiled.get("kvcache_block_size")) is int:
+        args.setdefault("block_size", compiled["kvcache_block_size"])
+    args.setdefault("enable_prefix_caching", False)
+    return {
+        "CUDA_VISIBLE_DEVICES": "",
+        # Enable only the Rebellions entry points so that other platform plugins in the same
+        # environment do not mix in.
+        "VLLM_PLUGINS": "rbln,rbln_new_models,rbln_custom_ops",
+        # The old SDK reads RBLN_DEVICES and the new vllm-rbln reads RBLN_VISIBLE_DEVICES. Both get
+        # the same value.
+        "RBLN_DEVICES": device.index, "RBLN_VISIBLE_DEVICES": device.index,
+        # Pin the optimum path so that a value left in the shell does not turn on the torch.compile
+        # path.
+        "VLLM_RBLN_USE_VLLM_MODEL": "0",
+        # PC3 still has an old SDK (0.9.1) in ~/.local. Disable the user site so that it does not
+        # shadow the chosen environment.
+        "PYTHONNOUSERSITE": "1",
+        # All measurements used the CPU sampler (0). The vendor default is the RBLN sampler, so 0 is
+        # set only when the shell did not choose.
+        "VLLM_RBLN_SAMPLER": os.environ.get("VLLM_RBLN_SAMPLER", "0"),
+    }
+
+
+def validate_legacy_cuda_device(python, device, env):
+    """Checks that the numeric mask given to NVIDIA_NUMERIC_MASK versions points at the intended GPU
+    UUID.
+    """
+    script = ("import json,torch; "
+              "print(json.dumps(str(torch.cuda.get_device_properties(0).uuid)))")
+    try:
+        result = subprocess.run([python, "-c", script], capture_output=True, text=True,
+                                env=child_environment(env), timeout=30, check=True)
+        actual = json.loads(result.stdout.strip().splitlines()[-1])
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError) as exc:
+        raise RuntimeMissingError(f"CUDA 장치 번호 {device.index} 검증 실패 ({python})", stage="runtime",
+                                  action="GPU 드라이버와 해당 Python의 CUDA 동작을 확인하세요.") from exc
+    if not actual.startswith("GPU-"):
+        actual = "GPU-" + actual
+    if actual != device.identifier:
+        raise UnsupportedConfigurationError(
+            f"CUDA 번호 {device.index}의 UUID가 일치하지 않습니다: "
+            f"expected={device.identifier}, actual={actual}", stage="runtime",
+            action="CUDA/NVML 장치 순서가 다른 환경에서는 UUID를 지원하는 별도 GPU 런타임을 사용하세요.")
+
+
+def missing_model(vendor, runtime, model):
+    """Returns (reason, remedy) if this vendor engine cannot serve model. An NPU needs a model
+    converted in advance.
+    """
+    models = runtime.get("models", {})
+    if vendor == "mobilint" and model not in models:
+        return (f"Mobilint 변환 모델이 지정되지 않았습니다: {model}",
+                "RUNTIMES.mobilint.models에 원본 모델명: NPU용 모델 경로를 지정하세요.")
+    if vendor == "rebellions" and not (Path(models.get(model, model)) / RBLN_CONFIG_FILE).is_file():
+        return (f"Rebellions 컴파일 산출물이 지정되지 않았습니다: {model}",
+                "RUNTIMES.rebellions.models에 원본 모델명: optimum-rbln 컴파일 디렉터리를 지정하세요.")
+    return None
+
+
+def auto_profile(model, runtimes, inventory):
+    """Without an IDX, uses every discovered device that can serve model as an independent engine.
+
+    This is the path that lets the same command work on PCs with different device sets. Devices are
+    chosen only by availability and by whether a converted model exists, and PD configurations are
+    never chosen. Excluded devices are kept together with the reason.
+    """
+    devices, mapping, skipped, counts = {}, {}, [], {}
+    # Logical names go GPU first, then NPU. Within a kind they follow vendor discovery order and
+    # real index order.
+    for device in sorted(inventory.devices,
+                         key=lambda item: (item.kind, VENDORS.index(item.vendor), int(item.index))):
+        runtime = runtimes.get(device.vendor, {})
+        problem = missing_model(device.vendor, runtime, model)
+        reason = None
+        if not device.usable:
+            reason = f"장치 상태 {device.status}"
+        elif problem:
+            reason = problem[0]
+        if reason:
+            skipped.append(f"{device.name}({device.identifier}): {reason}")
+            logger.warning("auto skip %s %s: %s", device.name, device.identifier, reason)
+            continue
+        logical = f"{device.kind}{counts.get(device.kind, 0)}"
+        counts[device.kind] = counts.get(device.kind, 0) + 1
+        name = runtime.get("device_names", {}).get(device.identifier, device.name)
+        devices[logical] = DeviceRequest(name, device.identifier)
+        mapping[logical] = device
+    if not mapping:
+        probes = "; ".join(f"{probe.vendor}: {probe.status} {probe.detail}".strip() for probe in inventory.probes)
+        raise DeviceNotFoundError(
+            f"자동 구성: 이 모델을 띄울 수 있는 장치가 없습니다: {model}. 제외={skipped or '없음'} 탐색=[{probes}]",
+            stage="mapping",
+            action="드라이버 도구(nvidia-smi, mobilint-cli, rbln-stat)와 RUNTIMES.<vendor>.models의 변환 모델을 확인하세요. "
+                   "`unified_vllm setup`이 이 PC의 Python 환경과 컴파일 산출물을 찾아 적어 줍니다.",
+        )
+    return Profile(AUTO, False, devices, None, None, runtimes), mapping
+
+
+def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
+    if not isinstance(model, str) or not model.strip():
+        raise ConfigurationError("model은 비어 있지 않은 문자열이어야 합니다.", stage="config")
+    if engine_options is not None and not isinstance(engine_options, dict):
+        raise ConfigurationError("engine_options는 딕셔너리여야 합니다.", stage="config")
+    if config is None:
+        config = default_config()
+    logger.info("config=%s", config)
+    # Configuration errors are reported before device discovery.
+    automatic = type(idx) is str and idx == AUTO
+    profile = None if automatic else load_profile(config, idx)
+    runtimes = load_runtimes(config) if automatic else profile.runtimes
+    inventory = discover_devices()
+    logger.info("discovery=%s", json.dumps(inventory.to_dict(), ensure_ascii=False))
+    if automatic:
+        profile, mapping = auto_profile(model, runtimes, inventory)
+    else:
+        mapping = map_devices(profile, inventory)
+    logger.info("profile model=%s idx=%s pd=%s devices=%s", model, idx, profile.pd_disaggregation,
+                {logical: device.name for logical, device in mapping.items()})
+    engines = []
+    checked = {}
+    for logical, device in mapping.items():
+        logger.info("mapping %s -> %s %s index=%s", logical, device.name, device.identifier, device.index)
+        runtime = profile.runtimes.get(device.vendor, {})
+        python = runtime.get("python") or sys.executable
+        actual_model = runtime.get("models", {}).get(model, model)
+        problem = missing_model(device.vendor, runtime, model)
+        if problem:
+            raise UnsupportedConfigurationError(problem[0], stage="model_compatibility", action=problem[1])
+        if profile.pd_disaggregation and device.vendor != "nvidia":
+            raise UnsupportedConfigurationError("PD는 NVIDIA GPU 두 개에서만 지원합니다.", stage="plan")
+        key = (python, device.vendor, profile.pd_disaggregation)
+        if key not in checked:
+            checked[key] = inspect_runtime(*key)
+        args = {**runtime.get("engine_args", {}), **(engine_options or {})}
+        reserved = {"model", "served_model_name", "kv_transfer_config", "tensor_parallel_size",
+                    "pipeline_parallel_size", "data_parallel_size", "distributed_executor_backend"}
+        if reserved & args.keys():
+            raise ConfigurationError(f"프로파일이 관리하는 옵션을 덮어쓸 수 없습니다: {sorted(reserved & args.keys())}", stage="config")
+        args["tensor_parallel_size"] = 1
+        args["disable_log_stats"] = False
+        env = {}
+        if device.vendor == "nvidia":
+            env = {"CUDA_VISIBLE_DEVICES": device.identifier, "CUDA_DEVICE_ORDER": "PCI_BUS_ID",
+                   "VLLM_USE_FLASHINFER_SAMPLER": "0",
+                   # Keep a Mobilint platform installed in the same environment from taking over
+                   # CUDA.
+                   "VLLM_PLUGINS": ""}
+            if checked[key].get("vllm") in NVIDIA_NUMERIC_MASK:
+                env["CUDA_VISIBLE_DEVICES"] = device.index
+                validate_legacy_cuda_device(python, device, env)
+            args.setdefault("enforce_eager", True)
+            args.setdefault("max_model_len", 4096)
+            args.setdefault("gpu_memory_utilization", 0.8)
+        elif device.vendor == "rebellions":
+            env = rebellions_engine(device, actual_model, args)
+        else:
+            # The real NPU number is passed through the model loader config of the official
+            # vllm-mblt.
+            extra = args.get("model_loader_extra_config", {})
+            if not isinstance(extra, dict):
+                raise ConfigurationError("model_loader_extra_config는 매핑이어야 합니다.", stage="config")
+            args["model_loader_extra_config"] = {**extra, "dev_no": int(device.index)}
+            env["CUDA_VISIBLE_DEVICES"] = ""
+            env["VLLM_PLUGINS"] = "mblt,mblt_models"
+        engines.append(EngineSpec(logical, device, python, actual_model, args, env))
+
+    if profile.pd_disaggregation:
+        if len({spec.model for spec in engines}) != 1 or len({spec.python for spec in engines}) != 1:
+            raise UnsupportedConfigurationError("PD에는 같은 모델과 같은 Python 환경이 필요합니다.", stage="plan")
+        ports = set()
+        for spec in engines:
+            spec.role = "prefill" if spec.logical == profile.prefill else "decode"
+            port = free_port()
+            while port in ports:
+                port = free_port()
+            ports.add(port)
+            spec.env.update(VLLM_NIXL_SIDE_CHANNEL_HOST="127.0.0.1", VLLM_NIXL_SIDE_CHANNEL_PORT=str(port))
+            spec.engine_args["enable_prefix_caching"] = False
+            spec.engine_args["kv_transfer_config"] = {
+                "kv_connector": "NixlConnector", "kv_buffer_device": "cuda",
+                "kv_role": "kv_producer" if spec.role == "prefill" else "kv_consumer",
+                "kv_load_failure_policy": "fail",
+                "kv_connector_extra_config": {"kv_lease_duration": 120},
+            }
+            logger.info("pd role=%s logical=%s device=%s connector=NIXL", spec.role, spec.logical, spec.device.identifier)
+    return Plan(model, profile, inventory, engines)

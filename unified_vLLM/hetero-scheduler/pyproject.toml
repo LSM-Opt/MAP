@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "hetero-scheduler"
+version = "0.1.0"
+description = "Shared whole-request routing policies for heterogeneous serving"
+requires-python = ">=3.10"
+dependencies = []
+
+# The sources sit next to this file. The directory name is not a valid module name, so they are
+# installed under the import name hetero_scheduler.
+[tool.setuptools]
+packages = ["hetero_scheduler"]
+
+[tool.setuptools.package-dir]
+hetero_scheduler = "."

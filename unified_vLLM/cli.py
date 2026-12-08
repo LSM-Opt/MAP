@@ -1,0 +1,156 @@
+"""CLI entry point. After reading the arguments it calls the same prepare_plan as the Python API."""
+
+import argparse
+import json
+import logging
+import math
+from pathlib import Path
+import signal
+import sys
+
+import uvicorn
+
+from hetero_scheduler import RoundRobinSelector
+
+from hetero_runtime.config import AUTO, DEFAULT_CONFIG, LOCAL_CONFIG
+from hetero_runtime.devices import VENDORS, discover_devices
+from hetero_runtime.errors import UnifiedVLLMError
+from hetero_runtime.local_setup import run_setup
+from hetero_runtime.online import OnlineRuntime
+from hetero_runtime.plan import prepare_plan
+from hetero_runtime.processes import bind_listener
+from .server import create_app
+
+
+class ManagedServer(uvicorn.Server):
+    def __init__(self, config, runtime):
+        super().__init__(config)
+        self.runtime = runtime
+
+    def handle_exit(self, sig, frame):
+        if not self.started:
+            self.runtime.cancel_startup()
+        super().handle_exit(sig, frame)
+
+
+def profile_index(value):
+    """--idx value: auto, which configures from the discovered devices, or an IDX number in
+    PROFILES.
+    """
+    if value == AUTO:
+        return AUTO
+    if not value.isdecimal():
+        raise argparse.ArgumentTypeError(f"0 이상의 정수 또는 {AUTO}여야 합니다: {value}")
+    return int(value)
+
+
+def vendor_python(value):
+    """--python value: VENDOR=PATH, the Python (or environment directory) that runs that vendor's
+    engine.
+    """
+    vendor, _, path = value.partition("=")
+    if vendor not in VENDORS or not path:
+        raise argparse.ArgumentTypeError(f"{'|'.join(VENDORS)}=경로 형식이어야 합니다: {value}")
+    return vendor, path
+
+
+def interactive():
+    return sys.stdin.isatty() and sys.stdout.isatty()
+
+
+def ask_python(vendor, candidates):
+    """Lets the user pick by number in a terminal when several environments can run the engine. None
+    if nothing is picked.
+    """
+    print(f"[{vendor}] 엔진을 띄울 수 있는 Python 환경이 {len(candidates)}개입니다. 어느 환경으로 띄울지 골라 주세요.")
+    for number, (python, versions) in enumerate(candidates, 1):
+        print(f"  {number}) {python} ({', '.join(f'{name} {version}' for name, version in versions.items())})")
+    while True:
+        try:
+            answer = input(f"번호(1~{len(candidates)}, 지금 고르지 않으려면 Enter): ").strip()
+        except EOFError:
+            return None
+        if not answer:
+            return None
+        if answer.isdecimal() and 1 <= int(answer) <= len(candidates):
+            return candidates[int(answer) - 1]
+        print(f"1부터 {len(candidates)} 사이의 번호를 입력하세요.")
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="unified_vllm", description="이종 장치용 vLLM 프로토타입 (장치 자동 구성 또는 YAML 프로파일)")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("devices", help="장치 목록 및 탐지 상태 출력 (모델 로딩 없음)")
+    setup = commands.add_parser(
+        "setup", help=f"이 PC의 벤더 Python 환경·컴파일 모델·장치 구성을 찾아 {LOCAL_CONFIG}에 기록 (설치·컴파일은 하지 않음)")
+    setup.add_argument("--config", default=DEFAULT_CONFIG, help="저장소 설정. 읽기만 하고 고치지 않습니다.")
+    setup.add_argument("--output", help=f"기록할 파일. 기본: --config 옆의 {Path(LOCAL_CONFIG).name}")
+    setup.add_argument("--search", action="append", metavar="DIR",
+                       help="Python 환경과 컴파일 산출물을 찾을 디렉터리(여러 번 가능). 기본: 홈과 저장소의 상위 디렉터리")
+    setup.add_argument("--model", action="append", default=[], metavar="NAME",
+                       help="디렉터리 이름으로 컴파일 산출물과 짝지을 원본 모델명(여러 번 가능)")
+    setup.add_argument("--python", action="append", default=[], type=vendor_python, metavar="VENDOR=PATH",
+                       help="이 벤더의 엔진을 띄울 Python 또는 환경 디렉터리(벤더마다 한 번). "
+                            "주지 않으면 적혀 있는 값, setup을 실행한 환경, 하나뿐인 후보 순으로 쓰고 여럿이면 묻습니다.")
+    setup.add_argument("--dry-run", action="store_true", help="찾은 내용만 출력하고 저장하지 않습니다.")
+    serve = commands.add_parser("serve", help="OpenAI 호환 서버 실행")
+    serve.add_argument("--model", required=True)
+    serve.add_argument("--config", help=f"기본: {LOCAL_CONFIG}이 있으면 그 파일, 없으면 {DEFAULT_CONFIG}")
+    serve.add_argument("--idx", type=profile_index, default=AUTO,
+                       help=f"{AUTO}(기본): 발견한 장치 가운데 모델을 띄울 수 있는 것을 모두 사용. 숫자: --config의 PROFILES IDX")
+    serve.add_argument("--host", default="127.0.0.1")
+    serve.add_argument("--port", type=int, default=8000)
+    serve.add_argument("--startup-timeout", type=float, default=300)
+    serve.add_argument("--request-timeout", type=float, default=600)
+    args = parser.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    runtime = None
+    listener = None
+    previous_sigterm = None
+    try:
+        if args.command == "devices":
+            print(json.dumps(discover_devices().to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "setup":
+            if len(dict(args.python)) != len(args.python):
+                parser.error("--python에 같은 벤더를 두 번 줄 수 없습니다.")
+            # Ask only when run directly in a terminal. In a script it prints the candidates with
+            # their commands and exits.
+            choose = ask_python if interactive() else None
+            result = run_setup(args.config, args.output, args.search, args.model, args.dry_run,
+                               dict(args.python), choose)
+            print("\n".join(result.lines))
+            return 0 if result.ready else 1
+        if not 0 < args.port < 65536 or args.startup_timeout <= 0 or args.request_timeout <= 0 or not all(math.isfinite(v) for v in (args.startup_timeout, args.request_timeout)):
+            parser.error("port는 1~65535, timeout은 양수여야 합니다.")
+        listener = bind_listener(args.host, args.port)
+        plan = prepare_plan(args.model, args.config, args.idx)
+        runtime = OnlineRuntime(plan, args.startup_timeout, selector=RoundRobinSelector())
+
+        def terminate(signum, frame):
+            raise KeyboardInterrupt
+
+        previous_sigterm = signal.signal(signal.SIGTERM, terminate)
+        app = create_app(runtime, args.request_timeout)
+        logging.info("online address=http://%s:%s model=%s idx=%s (준비 완료 후 요청 처리)",
+                     args.host, args.port, args.model, args.idx)
+        server = ManagedServer(uvicorn.Config(app, host=args.host, port=args.port, log_level="info"), runtime)
+        server.run(sockets=[listener])
+        return 0 if server.started else 1
+    except UnifiedVLLMError as exc:
+        logging.error("%s", json.dumps(exc.to_dict(), ensure_ascii=False))
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    finally:
+        if runtime is not None:
+            runtime.close()
+        if listener is not None:
+            listener.close()
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
