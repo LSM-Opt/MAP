@@ -1,3 +1,99 @@
+diff --git a/src/device/process_list.rs b/src/device/process_list.rs
+index 9d585b5..3151cb8 100644
+--- a/src/device/process_list.rs
++++ b/src/device/process_list.rs
+@@ -370,6 +370,43 @@ pub fn merge_gpu_processes(
+     merged
+ }
+ 
++/// Keep at most `max` rows of a process list already sorted by CPU usage
++/// (descending), but never drop a row that holds accelerator memory
++/// (PC3 local patch, 2026-12-07).
++///
++/// The local collector keeps the top rows by CPU and, on the following
++/// partial ticks, samples only those PIDs. A process whose CPU share is low or
++/// not yet sampled -- such as an NPU serving process between two full ticks,
++/// whose first selective sample has no CPU delta yet -- fell below the cut, so
++/// its accelerator row flickered in only on full ticks. Rows with device
++/// memory now displace the lowest-CPU rows without device memory instead.
++/// The result stays in CPU order, and only exceeds `max` when the device rows
++/// alone outnumber it.
++pub fn truncate_keeping_device_rows(processes: &mut Vec<ProcessInfo>, max: usize) {
++    if processes.len() <= max {
++        return;
++    }
++    let holds_device_memory = |p: &ProcessInfo| p.uses_gpu && p.used_memory > 0;
++    let rescued: Vec<ProcessInfo> = processes[max..]
++        .iter()
++        .filter(|p| holds_device_memory(p))
++        .cloned()
++        .collect();
++    processes.truncate(max);
++    let mut to_drop = rescued.len();
++    let mut index = processes.len();
++    while to_drop > 0 && index > 0 {
++        index -= 1;
++        if !holds_device_memory(&processes[index]) {
++            processes.remove(index);
++            to_drop -= 1;
++        }
++    }
++    // The rescued rows came from below the cut, so their CPU share is at most
++    // that of every kept row: appending them keeps the CPU order.
++    processes.extend(rescued);
++}
++
+ #[cfg(test)]
+ pub(super) mod tests {
+     use super::*;
+@@ -404,6 +441,47 @@ pub(super) mod tests {
+         }
+     }
+ 
++    fn with_cpu(mut p: ProcessInfo, cpu: f64) -> ProcessInfo {
++        p.cpu_percent = cpu;
++        p
++    }
++
++    /// PC3 local patch: a device-memory row below the CPU cut is kept and
++    /// displaces the lowest-CPU row without device memory.
++    #[test]
++    fn truncate_keeps_device_rows_below_the_cpu_cut() {
++        let mut rows = vec![
++            with_cpu(process(1, "", 0, false), 50.0),
++            with_cpu(process(2, "", 0, false), 40.0),
++            with_cpu(process(3, "npu-0", 8 << 30, true), 30.0),
++            with_cpu(process(4, "", 0, false), 20.0),
++            with_cpu(process(5, "", 0, false), 0.0),
++            with_cpu(process(6, "npu-0", 8 << 30, true), 0.0),
++            with_cpu(process(6, "npu-1", 8 << 30, true), 0.0),
++        ];
++        truncate_keeping_device_rows(&mut rows, 4);
++        let kept: Vec<(u32, &str)> = rows
++            .iter()
++            .map(|p| (p.pid, p.device_uuid.as_str()))
++            .collect();
++        // Top four by CPU were 1, 2, 3, 4. The two rows of pid 6 hold device
++        // memory, so they displace the two lowest-CPU rows without it (4, 2).
++        assert_eq!(kept, vec![(1, ""), (3, "npu-0"), (6, "npu-0"), (6, "npu-1")]);
++    }
++
++    #[test]
++    fn truncate_without_device_rows_is_a_plain_cut() {
++        let mut rows: Vec<ProcessInfo> = (1..=6)
++            .map(|pid| with_cpu(process(pid, "", 0, false), 10.0 - f64::from(pid)))
++            .collect();
++        truncate_keeping_device_rows(&mut rows, 3);
++        assert_eq!(rows.iter().map(|p| p.pid).collect::<Vec<_>>(), vec![1, 2, 3]);
++
++        let mut short = vec![process(9, "npu-0", 1, true)];
++        truncate_keeping_device_rows(&mut short, 3);
++        assert_eq!(short.len(), 1);
++    }
++
+     #[test]
+     fn multi_gpu_pid_preserved_as_multiple_rows() {
+         let all_processes = vec![process(123, "GPU", 0, true)];
 diff --git a/src/ui/local_details.rs b/src/ui/local_details.rs
 index 01d8f07..e87810b 100644
 --- a/src/ui/local_details.rs
@@ -450,3 +546,40 @@ index b705604..6908fa6 100644
 +        assert!(diagnostic_rows(&gpu).is_empty());
 +    }
 +}
+diff --git a/src/view/data_collection/local_collector.rs b/src/view/data_collection/local_collector.rs
+index 0e42db4..ab8fdb9 100644
+--- a/src/view/data_collection/local_collector.rs
++++ b/src/view/data_collection/local_collector.rs
+@@ -35,7 +35,7 @@ use crate::device::{
+     ChassisInfo, ChassisReader, CpuInfo, CpuReader, GpuInfo, GpuReader, MemoryInfo, MemoryReader,
+     MigGpuInfo, ProcessInfo, VgpuHostInfo, create_chassis_reader, get_cpu_readers, get_gpu_readers,
+     get_memory_readers, get_nvml_status_message, platform_detection::has_nvidia,
+-    process_list::merge_gpu_processes,
++    process_list::{merge_gpu_processes, truncate_keeping_device_rows},
+ };
+ 
+ #[cfg(target_os = "linux")]
+@@ -605,9 +605,8 @@ impl LocalCollector {
+                 .partial_cmp(&a.cpu_percent)
+                 .unwrap_or(std::cmp::Ordering::Equal)
+         });
+-        if all_processes_merged.len() > MAX_DISPLAY_PROCESSES {
+-            all_processes_merged.truncate(MAX_DISPLAY_PROCESSES);
+-        }
++        // PC3 local patch: rows holding accelerator memory are never cut.
++        truncate_keeping_device_rows(&mut all_processes_merged, MAX_DISPLAY_PROCESSES);
+ 
+         // Initialize tracked PIDs for selective refresh in subsequent cycles
+         let new_tracked_pids: Vec<sysinfo::Pid> = all_processes_merged
+@@ -752,9 +751,8 @@ impl LocalCollector {
+                 .partial_cmp(&a.cpu_percent)
+                 .unwrap_or(std::cmp::Ordering::Equal)
+         });
+-        if all_processes.len() > MAX_DISPLAY_PROCESSES {
+-            all_processes.truncate(MAX_DISPLAY_PROCESSES);
+-        }
++        // PC3 local patch: rows holding accelerator memory are never cut.
++        truncate_keeping_device_rows(&mut all_processes, MAX_DISPLAY_PROCESSES);
+ 
+         // Update tracked PIDs for next cycle (after truncation to top N)
+         let new_tracked_pids: Vec<sysinfo::Pid> = all_processes
