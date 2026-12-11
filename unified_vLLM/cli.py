@@ -78,8 +78,14 @@ def ask_python(vendor, candidates):
 
 
 def main(argv=None):
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv and argv[0] == "all-smi":
+        # Every later argument belongs to all-smi itself, --help included.
+        from .all_smi import run
+        return run(argv[1:])
     parser = argparse.ArgumentParser(prog="unified_vllm", description="이종 장치용 vLLM 프로토타입 (장치 자동 구성 또는 YAML 프로파일)")
     commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("all-smi", help="all-smi 장치 관측 화면 (tools/all-smi-npu를 빌드했으면 NPU 상세 행·패널 포함판)")
     commands.add_parser("devices", help="장치 목록 및 탐지 상태 출력 (모델 로딩 없음)")
     setup = commands.add_parser(
         "setup", help=f"이 PC의 벤더 Python 환경·컴파일 모델·장치 구성을 찾아 {LOCAL_CONFIG}에 기록 (설치·컴파일은 하지 않음)")
