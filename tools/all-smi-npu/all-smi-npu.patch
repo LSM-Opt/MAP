@@ -1,0 +1,452 @@
+diff --git a/src/ui/local_details.rs b/src/ui/local_details.rs
+index 01d8f07..e87810b 100644
+--- a/src/ui/local_details.rs
++++ b/src/ui/local_details.rs
+@@ -98,6 +98,9 @@ pub fn print_gpu_details<W: Write>(stdout: &mut W, info: &GpuInfo, width: usize)
+         };
+         push_field(stdout, &mut used, width, "Freq ", Color::Magenta, &display);
+     }
++    if info.device_type == "NPU" {
++        push_npu_live_fields(stdout, &mut used, width, info);
++    }
+ 
+     if let (Some(name), Some(version)) =
+         (info.detail.get("lib_name"), info.detail.get("lib_version"))
+@@ -130,6 +133,51 @@ pub fn print_gpu_details<W: Write>(stdout: &mut W, info: &GpuInfo, width: usize)
+     queue!(stdout, Print("\r\n")).unwrap();
+ }
+ 
++/// Live per-device values for an NPU inventory row (PC3 local patch,
++/// 2026-12-07).
++///
++/// The local summary and the GPU Metrics panel aggregate every accelerator,
++/// and an NPU has no NVML thresholds, P-state or clock, so upstream renders an
++/// NPU row as its name alone. These fields are placed before the library
++/// field so a narrow terminal keeps the live values. GPU rows are unchanged.
++fn push_npu_live_fields<W: Write>(stdout: &mut W, used: &mut usize, width: usize, info: &GpuInfo) {
++    let util = info
++        .utilization_reading()
++        .map_or_else(|| "N/A".to_string(), |u| format!("{u:.1}%"));
++    push_field(stdout, used, width, "Util ", Color::Green, &util);
++
++    if info.total_memory > 0 {
++        const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
++        let used_gib = info.used_memory as f64 / GIB;
++        let total_gib = info.total_memory as f64 / GIB;
++        let percent = 100.0 * info.used_memory as f64 / info.total_memory as f64;
++        push_field(
++            stdout,
++            used,
++            width,
++            "Mem ",
++            Color::Blue,
++            &format!("{used_gib:.2}/{total_gib:.2}GiB({percent:.0}%)"),
++        );
++    }
++
++    let temperature = info
++        .temperature_reading()
++        .map_or_else(|| "N/A".to_string(), |t| format!("{t}°C"));
++    push_field(stdout, used, width, "Temp ", Color::Magenta, &temperature);
++
++    // A die whose board power is counted on a sibling die shows the board
++    // value in parentheses, as the remote renderer does (issue #418).
++    let power = match info.power_consumption_reading() {
++        Some(watts) => format!("{watts:.1}W"),
++        None => match crate::device::readers::detail_keys::card_power_watts(&info.detail) {
++            Some(card_watts) => format!("({card_watts:.0}W)"),
++            None => "N/A".to_string(),
++        },
++    };
++    push_field(stdout, used, width, "Pwr ", Color::Red, &power);
++}
++
+ /// Render chassis-only details that are not already represented by the local
+ /// summary. Returns whether a row was emitted.
+ pub fn print_chassis_details<W: Write>(stdout: &mut W, info: &ChassisInfo, width: usize) -> bool {
+@@ -448,6 +496,67 @@ mod tests {
+         }
+     }
+ 
++    /// PC3 local patch (2026-12-07): an NPU inventory row carries its live
++    /// values, ahead of the library field, and never exceeds its width.
++    #[test]
++    fn local_npu_details_show_live_values() {
++        let mut npu = gpu();
++        npu.device_type = "NPU".to_string();
++        npu.name = "RBLN-CA22".to_string();
++        npu.gpu_core_count = None;
++        npu.frequency = 0;
++        npu.utilization = 37.5;
++        npu.temperature = 61;
++        npu.power_consumption = 62.1;
++        npu.used_memory = 8 * 1024 * 1024 * 1024;
++        npu.total_memory = 16 * 1024 * 1024 * 1024;
++        npu.detail = HashMap::from([
++            ("lib_name".to_string(), "RBLN-SDK".to_string()),
++            ("lib_version".to_string(), "3.0.0".to_string()),
++        ]);
++
++        let mut rendered = Vec::new();
++        print_gpu_details(&mut rendered, &npu, 120);
++        let visible = visible_lines(&rendered).join("");
++        let plain: String = {
++            let mut out = String::new();
++            let mut chars = visible.chars().peekable();
++            while let Some(c) = chars.next() {
++                if c == '\u{1b}' {
++                    if chars.peek() == Some(&'[') {
++                        chars.next();
++                        for c in chars.by_ref() {
++                            if ('@'..='~').contains(&c) {
++                                break;
++                            }
++                        }
++                    }
++                    continue;
++                }
++                out.push(c);
++            }
++            out
++        };
++        for expected in [
++            "Util 37.5%",
++            "Mem 8.00/16.00GiB(50%)",
++            "Temp 61°C",
++            "Pwr 62.1W",
++            "RBLN-SDK 3.0.0",
++        ] {
++            assert!(plain.contains(expected), "missing {expected}: {plain}");
++        }
++        assert!(plain.find("Pwr").unwrap() < plain.find("RBLN-SDK").unwrap());
++
++        for width in [20, 40, 80] {
++            let mut narrow = Vec::new();
++            print_gpu_details(&mut narrow, &npu, width);
++            for line in visible_lines(&narrow) {
++                assert!(ansi_display_width(&line) <= width, "{width}: {line:?}");
++            }
++        }
++    }
++
+     #[test]
+     fn local_gpu_details_omit_summary_metrics() {
+         let mut rendered = Vec::new();
+diff --git a/src/ui/renderers/gpu_renderer.rs b/src/ui/renderers/gpu_renderer.rs
+index b705604..6908fa6 100644
+--- a/src/ui/renderers/gpu_renderer.rs
++++ b/src/ui/renderers/gpu_renderer.rs
+@@ -107,6 +107,14 @@ pub fn gpu_render_line_count_with_lookup(
+         lines += 1;
+     }
+ 
++    // PC3 local patch: optional NPU status and hardware rows.
++    if npu_has_status_row(gpu) {
++        lines += 1;
++    }
++    if npu_has_hw_row(gpu) {
++        lines += 1;
++    }
++
+     // Optional vGPU section: header + one row per instance. O(1) UUID
+     // lookup with hostname+gpu_name fallback for remote-mode data.
+     let matched = vgpu_lookup
+@@ -424,6 +432,10 @@ pub fn print_gpu_info<W: Write>(
+     // reported. Uses the shared SUB_ITEM_INDENT like the thermal row above.
+     render_hardware_details_row(stdout, info);
+ 
++    // PC3 local patch: NPU status and hardware rows (no-op for other devices).
++    render_npu_status_row(stdout, info);
++    render_npu_hw_row(stdout, info);
++
+     // Calculate gauge widths with 5 char padding on each side and 2 space separation
+     let available_width = width.saturating_sub(10); // 5 padding each side
+     let is_apple_silicon = info.name.contains("Apple") || info.name.contains("Metal");
+@@ -661,6 +673,137 @@ fn gpu_has_hardware_details_row(gpu: &GpuInfo) -> bool {
+         || !gpu.nvlink_remote_devices.is_empty()
+ }
+ 
++// ----------------------------------------------------------------------------
++// PC3 local patch (2026-12-07): Rebellions NPU status and hardware rows.
++//
++// The Rebellions reader stores the NPU state it reads from `rbln-stat --json`
++// in `GpuInfo::detail` (P-state, status, firmware, KMD, PCIe, device node,
++// serial), because the NVML-shaped fields (thresholds, `performance_state`,
++// NUMA, GSP) do not apply. Upstream renders none of it, so an NPU row is its
++// name alone. These two rows show it, under the same indent as the GPU
++// thermal and HW rows. Each row is kept below 80 columns because the secondary
++// rows are not clipped to the terminal width. Both are counted in
++// `gpu_render_line_count_with_lookup`, so the layout and PgUp/PgDn math match.
++// ----------------------------------------------------------------------------
++
++const NPU_STATUS_KEYS: [&str; 3] = ["Performance State", "Status", "Serial ID"];
++const NPU_HW_KEYS: [&str; 7] = [
++    "Firmware Version",
++    "KMD Version",
++    "PCI Link Speed",
++    "PCIe Link Width",
++    "PCI Bus ID",
++    "PCI NUMA Node",
++    "Device Path",
++];
++
++fn npu_detail<'a>(gpu: &'a GpuInfo, key: &str) -> Option<&'a str> {
++    gpu.detail
++        .get(key)
++        .map(|value| value.trim())
++        .filter(|value| !value.is_empty())
++}
++
++/// Return true when an NPU row carries any field of the NPU status row.
++pub(crate) fn npu_has_status_row(gpu: &GpuInfo) -> bool {
++    gpu.device_type == "NPU" && NPU_STATUS_KEYS.iter().any(|key| npu_detail(gpu, key).is_some())
++}
++
++/// Return true when an NPU row carries any field of the NPU hardware row.
++pub(crate) fn npu_has_hw_row(gpu: &GpuInfo) -> bool {
++    gpu.device_type == "NPU" && NPU_HW_KEYS.iter().any(|key| npu_detail(gpu, key).is_some())
++}
++
++/// Print ` label:value` (the first field without the leading space).
++fn print_npu_field<W: Write>(
++    stdout: &mut W,
++    first: &mut bool,
++    label: &str,
++    label_color: Color,
++    value: &str,
++    value_color: Color,
++) {
++    if !*first {
++        print_colored_text(stdout, " ", Color::White, None, None);
++    }
++    *first = false;
++    print_colored_text(stdout, label, label_color, None, None);
++    print_colored_text(stdout, value, value_color, None, None);
++}
++
++/// Render the NPU status row:
++///
++/// ```text
++///       P-State:P14 Status:normal SN:0000000012345678
++/// ```
++///
++/// The P-state is shown as the driver reports it. Its scale is the vendor's,
++/// so it is not coloured with the NVML P0/P15 convention.
++fn render_npu_status_row<W: Write>(stdout: &mut W, info: &GpuInfo) {
++    if !npu_has_status_row(info) {
++        return;
++    }
++    print_colored_text(stdout, SUB_ITEM_INDENT, Color::White, None, None);
++    let mut first = true;
++    if let Some(pstate) = npu_detail(info, "Performance State") {
++        print_npu_field(stdout, &mut first, "P-State:", Color::DarkBlue, pstate, Color::White);
++    }
++    if let Some(status) = npu_detail(info, "Status") {
++        let color = if status.eq_ignore_ascii_case("normal") {
++            Color::Green
++        } else {
++            Color::Yellow
++        };
++        print_npu_field(stdout, &mut first, "Status:", Color::DarkYellow, status, color);
++    }
++    if let Some(serial) = npu_detail(info, "Serial ID") {
++        print_npu_field(stdout, &mut first, "SN:", Color::DarkGrey, serial, Color::White);
++    }
++    queue!(stdout, Print("\r\n")).unwrap();
++}
++
++/// Render the NPU hardware row:
++///
++/// ```text
++///       HW FW:3.0.0 KMD:3.0.0 PCIe:32.0GT/s x16 Bus:0000:70:00.0 NUMA:0 rbln0
++/// ```
++fn render_npu_hw_row<W: Write>(stdout: &mut W, info: &GpuInfo) {
++    if !npu_has_hw_row(info) {
++        return;
++    }
++    print_colored_text(stdout, SUB_ITEM_INDENT, Color::White, None, None);
++    print_colored_text(stdout, "HW", Color::DarkMagenta, None, None);
++    let mut first = false;
++    if let Some(firmware) = npu_detail(info, "Firmware Version") {
++        print_npu_field(stdout, &mut first, "FW:", Color::DarkGreen, firmware, Color::White);
++    }
++    if let Some(kmd) = npu_detail(info, "KMD Version") {
++        print_npu_field(stdout, &mut first, "KMD:", Color::DarkGreen, kmd, Color::White);
++    }
++    let link = match (
++        npu_detail(info, "PCI Link Speed"),
++        npu_detail(info, "PCIe Link Width"),
++    ) {
++        (Some(speed), Some(width)) => Some(format!("{speed} x{width}")),
++        (Some(speed), None) => Some(speed.to_string()),
++        (None, Some(width)) => Some(format!("x{width}")),
++        (None, None) => None,
++    };
++    if let Some(link) = link {
++        print_npu_field(stdout, &mut first, "PCIe:", Color::DarkYellow, &link, Color::White);
++    }
++    if let Some(bus) = npu_detail(info, "PCI Bus ID") {
++        print_npu_field(stdout, &mut first, "Bus:", Color::DarkYellow, bus, Color::White);
++    }
++    if let Some(numa) = npu_detail(info, "PCI NUMA Node") {
++        print_npu_field(stdout, &mut first, "NUMA:", Color::DarkYellow, numa, Color::White);
++    }
++    if let Some(path) = npu_detail(info, "Device Path") {
++        print_npu_field(stdout, &mut first, "", Color::White, path, Color::Cyan);
++    }
++    queue!(stdout, Print("\r\n")).unwrap();
++}
++
+ /// Human-readable label for the GSP firmware mode gauge, used in the TUI
+ /// hardware-details row. Mirrors the `all_smi_gpu_gsp_firmware_mode` code
+ /// emitted by the exporter (`0=disabled`, `1=enabled`, `2=default`).
+@@ -776,6 +919,8 @@ fn render_hardware_details_row<W: Write>(stdout: &mut W, info: &GpuInfo) {
+ pub(crate) fn print_gpu_diagnostic_rows<W: Write>(stdout: &mut W, info: &GpuInfo) {
+     render_thermal_pstate_row(stdout, info);
+     render_hardware_details_row(stdout, info);
++    render_npu_status_row(stdout, info);
++    render_npu_hw_row(stdout, info);
+ }
+ 
+ /// Tally NvLinks by remote-type classification for the summary column.
+@@ -1755,3 +1900,140 @@ mod tests {
+         assert_eq!(count_nvlink_remote_types(&links), (1, 1, 1, 1));
+     }
+ }
++
++/// PC3 local patch (2026-12-07): NPU status / hardware rows.
++#[cfg(test)]
++mod pc3_npu_tests {
++    use super::*;
++    use std::collections::HashMap;
++    use crate::ui::text::ansi_display_width;
++
++    fn ca22(detail: &[(&str, &str)]) -> GpuInfo {
++        GpuInfo {
++            uuid: "72959fb3-06a5-4175-a791-e505ff0612e7".to_string(),
++            time: String::new(),
++            name: "RBLN-CA22".to_string(),
++            device_type: "NPU".to_string(),
++            host_id: "h".to_string(),
++            hostname: "h".to_string(),
++            instance: "h".to_string(),
++            utilization: 37.5,
++            ane_utilization: 0.0,
++            dla_utilization: None,
++            tensorcore_utilization: None,
++            temperature: 61,
++            used_memory: 12_605_000_000,
++            total_memory: 16_877_879_296,
++            frequency: 0,
++            power_consumption: 62.1,
++            gpu_core_count: None,
++            temperature_threshold_slowdown: None,
++            temperature_threshold_shutdown: None,
++            temperature_threshold_max_operating: None,
++            temperature_threshold_acoustic: None,
++            performance_state: None,
++            fan_speed_rpm: None,
++            numa_node_id: None,
++            gsp_firmware_mode: None,
++            gsp_firmware_version: None,
++            nvlink_remote_devices: Vec::new(),
++            gpm_metrics: None,
++            detail: detail
++                .iter()
++                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
++                .collect(),
++        }
++    }
++
++    fn pc3_detail() -> Vec<(&'static str, &'static str)> {
++        vec![
++            ("Board Info", "0005000c"),
++            ("Device Path", "rbln0"),
++            ("Firmware Version", "3.0.0"),
++            ("KMD Version", "3.0.0"),
++            ("Location", "5"),
++            ("PCI Bus ID", "0000:70:00.0"),
++            ("PCI Link Speed", "32.0GT/s"),
++            ("PCI NUMA Node", "0"),
++            ("PCIe Link Width", "16"),
++            ("Performance State", "P14"),
++            ("Serial ID", "0000000012345678"),
++            ("Status", "normal"),
++            ("lib_name", "RBLN-SDK"),
++            ("lib_version", "3.0.0"),
++        ]
++    }
++
++    fn strip_ansi(raw: &str) -> String {
++        let mut out = String::new();
++        let mut chars = raw.chars().peekable();
++        while let Some(c) = chars.next() {
++            if c == '\u{1b}' {
++                if chars.peek() == Some(&'[') {
++                    chars.next();
++                    for c in chars.by_ref() {
++                        if ('@'..='~').contains(&c) {
++                            break;
++                        }
++                    }
++                }
++                continue;
++            }
++            out.push(c);
++        }
++        out
++    }
++
++    fn diagnostic_rows(info: &GpuInfo) -> Vec<String> {
++        let mut buf: Vec<u8> = Vec::new();
++        print_gpu_diagnostic_rows(&mut buf, info);
++        strip_ansi(&String::from_utf8_lossy(&buf))
++            .split("\r\n")
++            .filter(|line| !line.is_empty())
++            .map(ToString::to_string)
++            .collect()
++    }
++
++    #[test]
++    fn npu_rows_show_status_and_hardware() {
++        let rows = diagnostic_rows(&ca22(&pc3_detail()));
++        assert_eq!(rows.len(), 2, "{rows:?}");
++        assert!(rows[0].contains("P-State:P14"), "{rows:?}");
++        assert!(rows[0].contains("Status:normal"), "{rows:?}");
++        assert!(rows[0].contains("SN:0000000012345678"), "{rows:?}");
++        assert!(rows[1].contains("HW FW:3.0.0 KMD:3.0.0"), "{rows:?}");
++        assert!(rows[1].contains("PCIe:32.0GT/s x16"), "{rows:?}");
++        assert!(rows[1].contains("Bus:0000:70:00.0"), "{rows:?}");
++        assert!(rows[1].contains("NUMA:0"), "{rows:?}");
++        assert!(rows[1].ends_with(" rbln0"), "{rows:?}");
++        for row in &rows {
++            assert!(ansi_display_width(row) < 80, "row too wide: {row:?}");
++        }
++    }
++
++    #[test]
++    fn npu_rows_are_counted_in_the_layout() {
++        let npu = ca22(&pc3_detail());
++        let none = HashMap::new();
++        // Base 2 (header + gauges) + NPU status + NPU hardware.
++        assert_eq!(
++            gpu_render_line_count_with_lookup(&npu, &[], &[], &none, &none),
++            4
++        );
++        let bare = ca22(&[]);
++        assert_eq!(
++            gpu_render_line_count_with_lookup(&bare, &[], &[], &none, &none),
++            2
++        );
++        assert!(diagnostic_rows(&bare).is_empty());
++    }
++
++    #[test]
++    fn gpu_rows_ignore_npu_detail_keys() {
++        let mut gpu = ca22(&pc3_detail());
++        gpu.device_type = "GPU".to_string();
++        assert!(!npu_has_status_row(&gpu));
++        assert!(!npu_has_hw_row(&gpu));
++        assert!(diagnostic_rows(&gpu).is_empty());
++    }
++}
