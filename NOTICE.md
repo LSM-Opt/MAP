@@ -1,7 +1,7 @@
 # NOTICE
 
 MAP: Model Analysis & Planning Engine (Unified-vLLM)
-Copyright 2025-2026 The LSM-Opt MAP Authors
+Copyright 2025-2026 ETRI (Electronics and Telecommunications Research Institute)
 
 This product is licensed under the Apache License, Version 2.0. See [LICENSE.md](LICENSE.md).
 
@@ -28,6 +28,6 @@ Vendor engines and libraries (for example vLLM, vllm-mblt, vllm-rbln, optimum-rb
 | --- | --- |
 | License | Apache License 2.0, in [LICENSE.md](LICENSE.md) |
 | Repository | <https://github.com/LSM-Opt/MAP> |
-| Copyright holder | Recorded as "The LSM-Opt MAP Authors" until the owning organization confirms its name |
+| Copyright holder | ETRI (Electronics and Telecommunications Research Institute) |
 | Named maintainers | Not designated yet |
 | Release contact and private security-reporting route | Not designated yet |
