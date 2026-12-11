@@ -262,7 +262,7 @@ To track a P/D request, send `x-unified-vllm-request-id` with a unique 32-charac
 
 ```text
 MAP/
-├── README.md, README.ko.md, CONTRIBUTING.md, LICENSE.md, NOTICE.md
+├── README.md, README.ko.md, CONTRIBUTING.md, CONTRIBUTING.ko.md, LICENSE.md, NOTICE.md
 ├── pyproject.toml
 ├── requirements.txt
 ├── configs/

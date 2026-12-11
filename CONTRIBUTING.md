@@ -1,3 +1,8 @@
+<p align="right">
+  <a href="CONTRIBUTING.md"><img alt="English" src="https://img.shields.io/badge/English-1f6feb?style=for-the-badge"></a>
+  <a href="CONTRIBUTING.ko.md"><img alt="한국어" src="https://img.shields.io/badge/%ED%95%9C%EA%B5%AD%EC%96%B4-8c959f?style=for-the-badge"></a>
+</p>
+
 # Contributing to Unified-vLLM
 
 Thank you for contributing to Unified-vLLM. Bug reports, documentation improvements, reproducible tests, and implementation changes are welcome. This guide describes the source layout, development workflow, and evidence to include with a change.
@@ -113,7 +118,7 @@ Paths below are relative to the repository root:
 | `unified_vLLM/hetero-runtime/local_setup.py` | Support environment selection and vendor-specific artifact discovery or mapping as appropriate. |
 | `unified_vLLM/hetero-runtime/online.py`, `offline.py`, `worker.py`, `vllm_cli.py` | Confirm that the new backend supports the existing serving and offline interfaces and lifecycle rules. |
 | `configs/meta_demo.yaml` | Add portable runtime defaults and model mappings; keep local interpreters and artifact paths out of this file. |
-| `README.md`, `NOTICE.md` | Document the actual supported scope, environment requirements, external components, and license evidence. |
+| `README.md`, `README.ko.md`, `NOTICE.md` | Document the actual supported scope, environment requirements, external components, and license evidence. |
 
 Add parser and configuration cases, and record integration results on the target hardware. A new vendor does not automatically gain P/D support; this implementation permits P/D only between two NVIDIA devices.
 

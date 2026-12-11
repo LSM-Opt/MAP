@@ -262,7 +262,7 @@ P/D 요청을 추적하려면 `x-unified-vllm-request-id`에 새로 만든 UUID�
 
 ```text
 MAP/
-├── README.md, README.ko.md, CONTRIBUTING.md, LICENSE.md, NOTICE.md
+├── README.md, README.ko.md, CONTRIBUTING.md, CONTRIBUTING.ko.md, LICENSE.md, NOTICE.md
 ├── pyproject.toml
 ├── requirements.txt
 ├── configs/
@@ -279,8 +279,8 @@ MAP/
         └── pyproject.toml, core.py, selectors.py, __init__.py, requirements.txt
 ```
 
-저장소에는 아직 자동 테스트나 CI 설정이 없습니다. 개발 중 확인 방법과 하드웨어 검증 안내는 [CONTRIBUTING.md](CONTRIBUTING.md)를 보세요.
+저장소에는 아직 자동 테스트나 CI 설정이 없습니다. 개발 중 확인 방법과 하드웨어 검증 안내는 [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md)를 보세요.
 
 ## 기여와 라이선스
 
-기여 방법은 [CONTRIBUTING.md](CONTRIBUTING.md)를, 저작자 표시와 아직 정해지지 않은 배포 항목은 [NOTICE.md](NOTICE.md)를 보세요. 이 프로젝트는 [Apache License 2.0](LICENSE.md)으로 배포됩니다. 외부 엔진, SDK, 의존성, 모델은 각자의 조건을 따릅니다.
+기여 방법은 [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md)를, 저작자 표시와 아직 정해지지 않은 배포 항목은 [NOTICE.md](NOTICE.md)를 보세요. 이 프로젝트는 [Apache License 2.0](LICENSE.md)으로 배포됩니다. 외부 엔진, SDK, 의존성, 모델은 각자의 조건을 따릅니다.
