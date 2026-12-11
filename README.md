@@ -1,6 +1,20 @@
-# Unified-vLLM
+# MAP: Model Analysis & Planning Engine
 
-Unified-vLLM is a prototype for running large language model inference across NVIDIA GPUs, Mobilint NPUs, and Rebellions NPUs on a single Linux host. It discovers devices, starts isolated vendor engine processes, and routes requests through one command-line interface or a small Python API modeled on vLLM.
+MAP analyzes the structure and computational characteristics of very large AI models and plans the code conversion that lets them run efficiently on heterogeneous AI accelerators.
+
+MAP is the **first stage** of the LSM-Opt pipeline. Its results set the direction for the later stages, computation graph optimization (GOP) and code generation (HCG).
+
+**Key responsibilities**
+
+- Analyze the structure of very large AI models
+- Extract model characteristics independently of the framework
+- Plan conversion strategies under hardware constraints
+
+⬅️ [Back to LSM-Opt](https://github.com/LSM-Opt)
+
+## Unified-vLLM
+
+This repository holds MAP's implementation, Unified-vLLM. Unified-vLLM is a prototype for running large language model inference across NVIDIA GPUs, Mobilint NPUs, and Rebellions NPUs on a single Linux host. It discovers devices, starts isolated vendor engine processes, and routes requests through one command-line interface or a small Python API modeled on vLLM.
 
 The package version in the source is **0.1.0**. The implementation provides a subset of vLLM-style functionality; it is not a complete replacement for vLLM or the OpenAI API.
 
