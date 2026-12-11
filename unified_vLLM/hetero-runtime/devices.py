@@ -200,7 +200,8 @@ def parse_rebellions(text):
         if isinstance(uuid, str) and uuid.strip():
             identifier = uuid.strip()
         else:
-            identifier = "/dev/" + (node.strip() if isinstance(node, str) and node.strip() else f"rbln{index}")
+            node = node.strip() if isinstance(node, str) and node.strip() else f"rbln{index}"
+            identifier = node if node.startswith("/dev/") else f"/dev/{node}"
         memory = row.get("memory") if isinstance(row.get("memory"), dict) else {}
         total, used = bytes_to_mib(memory.get("total")), bytes_to_mib(memory.get("used"))
         free = total - used if total is not None and used is not None and used <= total else None
