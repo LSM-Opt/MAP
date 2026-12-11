@@ -196,7 +196,11 @@ def read_artifact(directory):
         return None
     batch, length = (value if type(value) is int and value > 0 else 0
                      for value in (compiled.get("batch_size"), compiled.get("max_seq_len")))
-    return {"path": directory, "batch": batch, "length": length, "boards": rbln_board_count(compiled)}
+    try:
+        boards = rbln_board_count(compiled)
+    except UnifiedVLLMError:
+        return None
+    return {"path": directory, "batch": batch, "length": length, "boards": boards}
 
 
 def describe(artifact):

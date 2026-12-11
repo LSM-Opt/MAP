@@ -108,13 +108,21 @@ def read_rbln_config(model):
 
 
 def rbln_board_count(compiled):
-    """Number of boards a compiled artifact needs for one engine. RSD is fixed at compile time.
-
-    It reads _compile_cfgs[].tensor_parallel_size in rbln_config.json (the same criterion as the
-    validation code used in the PC3 measurements).
-    """
-    sizes = [cfg.get("tensor_parallel_size") for cfg in compiled.get("_compile_cfgs") or [] if isinstance(cfg, dict)]
-    return max([size for size in sizes if type(size) is int and size > 0], default=1)
+    """Read the maximum RSD width in both Optimum-RBLN configuration formats."""
+    configs = compiled.get("_compile_cfgs", [])
+    if not isinstance(configs, list) or any(not isinstance(cfg, dict) for cfg in configs):
+        raise UnsupportedConfigurationError("rbln_config.json의 _compile_cfgs는 객체 배열이어야 합니다.",
+                                            stage="model_compatibility")
+    width = 1
+    for cfg in [compiled, *configs]:
+        for key in ("num_devices", "tensor_parallel_size"):
+            if key in cfg:
+                value = cfg[key]
+                if type(value) is not int or value < 1:
+                    raise UnsupportedConfigurationError(f"rbln_config.json의 {key}는 양의 정수여야 합니다.",
+                                                       stage="model_compatibility")
+                width = max(width, value)
+    return width
 
 
 def rebellions_engine(device, model, args):
