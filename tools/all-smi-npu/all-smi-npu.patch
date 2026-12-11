@@ -150,21 +150,32 @@ index 9d585b5..3151cb8 100644
      fn multi_gpu_pid_preserved_as_multiple_rows() {
          let all_processes = vec![process(123, "GPU", 0, true)];
 diff --git a/src/ui/gpu_sparkline_panel.rs b/src/ui/gpu_sparkline_panel.rs
-index e470c6a..396c902 100644
+index e470c6a..469b424 100644
 --- a/src/ui/gpu_sparkline_panel.rs
 +++ b/src/ui/gpu_sparkline_panel.rs
-@@ -132,8 +132,8 @@ pub fn render_combined_activity_panel<W: Write>(
+@@ -130,10 +130,18 @@ pub fn render_combined_activity_panel<W: Write>(
+     // history is handed down as a slice so `activity_panel` stays decoupled
+     // from `AppState`.
      let cpu_history: Vec<f64> = state.cpu_utilization_history.iter().copied().collect();
-     let left_lines = render_cpu_lines(cpu_info, &cpu_history, width, terminal_rows);
+-    let left_lines = render_cpu_lines(cpu_info, &cpu_history, width, terminal_rows);
++    let mut left_lines = render_cpu_lines(cpu_info, &cpu_history, width, terminal_rows);
  
 -    // Render right half (GPU) into line buffer
 -    let right_lines = render_gpu_lines(state, right_width, terminal_rows);
 +    // Render right half (GPU, and NPU when present) into line buffer
 +    let right_lines = render_accelerator_lines(state, right_width, terminal_rows);
++
++    // PC3 local patch: when the accelerator half is taller than the CPU panel
++    // (per-device grid), a "System" box fills the rest of the left half
++    // instead of leaving it blank. It never makes the panel taller.
++    let gap = right_lines.len().saturating_sub(left_lines.len());
++    if gap >= SYSTEM_BOX_MIN_LINES {
++        left_lines.extend(render_system_box(state, left_width, gap, terminal_rows));
++    }
  
      // Determine total lines needed (max of both halves)
      let total_lines = left_lines.len().max(right_lines.len());
-@@ -201,16 +201,26 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
+@@ -201,16 +209,26 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
      let ane = show_ane_row(state);
      let npu = show_npu_row(state);
      let rows = build_rows(state, is_apple, ane, npu);
@@ -193,7 +204,7 @@ index e470c6a..396c902 100644
          if let Some(util) = rows.first() {
              lines.extend(draw_gpu_util_graph(util, panel_width));
          }
-@@ -223,7 +233,7 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
+@@ -223,7 +241,7 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
          }
      } else {
          // Content rows (one single-row sparkline per metric).
@@ -202,7 +213,7 @@ index e470c6a..396c902 100644
              lines.push(render_line_to_string(|w| {
                  draw_sparkline_row(w, row, panel_width);
              }));
-@@ -238,6 +248,449 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
+@@ -238,6 +256,590 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
      lines
  }
  
@@ -558,6 +569,147 @@ index e470c6a..396c902 100644
 +    }
 +}
 +
++// ---------------------------------------------------------------------------
++// PC3 local patch (2026-12-07, third request): "System" box under the CPU
++// panel. With the per-device grid the accelerator half is two boxes tall and
++// the CPU panel one, so the left half had a blank block. The box is exactly as
++// tall as that block: host RAM use and the summed accelerator power as
++// multi-row graphs when there is room for both, then single-row CPU
++// temperature and GPU / NPU power sums, padded with empty bordered rows only
++// when the block is taller than its metrics.
++// ---------------------------------------------------------------------------
++
++/// Smallest block worth a box: borders plus one content row.
++const SYSTEM_BOX_MIN_LINES: usize = 3;
++
++/// Rows for the System box, most useful first.
++fn build_system_rows(state: &AppState) -> Vec<SparklineRow> {
++    let mut rows = Vec::with_capacity(5);
++
++    let ram: Vec<f64> = state.system_memory_history.iter().copied().collect();
++    let ram_range = soft_range(&ram, PERCENT_SOFT_MIN_SPAN, PERCENT_SOFT_GRID, PERCENT_DOMAIN);
++    rows.push(SparklineRow {
++        label: "RAM",
++        short_label: "RAM",
++        color: ThemeConfig::memory_color(),
++        latest_str: format!("{:.1}%", ram.last().copied().unwrap_or(0.0)),
++        min_max_str: scale_badge(ram_range.0, ram_range.1),
++        history: ram,
++        range: Some(ram_range),
++        badge: None,
++    });
++
++    let power: Vec<f64> = state.package_power_history.iter().copied().collect();
++    let power_ceiling = power_range(&state.gpu_info, &power).1;
++    let power_rng = soft_range(
++        &power,
++        power_soft_min_span(power_ceiling),
++        power_soft_grid(power_ceiling),
++        (0.0, power_ceiling),
++    );
++    rows.push(SparklineRow {
++        label: "Accel Pwr",
++        short_label: "Pwr",
++        color: ThemeConfig::power_color(),
++        latest_str: format!("{:.1}W", power.last().copied().unwrap_or(0.0)),
++        min_max_str: scale_badge(power_rng.0, power_rng.1),
++        history: power,
++        range: Some(power_rng),
++        badge: None,
++    });
++
++    let cpu_temp: Vec<f64> = state.cpu_temperature_history.iter().copied().collect();
++    if cpu_temp.iter().any(|t| *t > 0.0) {
++        let temp_rng = soft_range(&cpu_temp, TEMP_SOFT_MIN_SPAN, TEMP_SOFT_GRID, (0.0, 100.0));
++        rows.push(SparklineRow {
++            label: "CPU Temp",
++            short_label: "Temp",
++            color: ThemeConfig::thermal_color(),
++            latest_str: format!("{:.0}\u{00B0}C", cpu_temp.last().copied().unwrap_or(0.0)),
++            min_max_str: scale_badge(temp_rng.0, temp_rng.1),
++            history: cpu_temp,
++            range: Some(temp_rng),
++            badge: None,
++        });
++    }
++
++    for (label, history) in [("GPU Pwr", &state.gpu_power_history), ("NPU Pwr", &state.npu_power_history)] {
++        if history.is_empty() {
++            continue;
++        }
++        let values: Vec<f64> = history.iter().copied().collect();
++        let peak = values.iter().copied().fold(0.0_f64, f64::max).max(1.0);
++        let rng = soft_range(&values, power_soft_min_span(peak), power_soft_grid(peak), (0.0, peak * 1.25));
++        rows.push(SparklineRow {
++            label,
++            short_label: "Pwr",
++            color: ThemeConfig::power_color(),
++            latest_str: format!("{:.1}W", values.last().copied().unwrap_or(0.0)),
++            min_max_str: scale_badge(rng.0, rng.1),
++            history: values,
++            range: Some(rng),
++            badge: None,
++        });
++    }
++    rows
++}
++
++/// The System box, exactly `height` lines of `panel_width` columns.
++fn render_system_box(state: &AppState, panel_width: usize, height: usize, terminal_rows: u16) -> Vec<String> {
++    let content_rows = height.saturating_sub(2);
++    let rows = build_system_rows(state);
++    let content_width = panel_width.saturating_sub(4);
++    let graph = |row: &SparklineRow| -> Vec<String> {
++        let (low, high) = row.range.unwrap_or((0.0, 100.0));
++        let (range, axis) = if row.label == "RAM" {
++            ((0.0, 100.0), "0-100".to_string())
++        } else {
++            ((0.0, high.max(low + 1.0)), format!("0-{high:.0}W"))
++        };
++        activity_panel::multirow_graph_lines(
++            &row.history,
++            range,
++            row.color,
++            ThemeConfig::accent_color(),
++            content_width,
++            &format!("{} {}", row.label, row.latest_str),
++            &axis,
++        )
++    };
++
++    let mut lines = vec![render_line_to_string(|w| draw_top_border(w, "System", panel_width))];
++    let mut next = 0;
++    if use_multirow_graphs(terminal_rows) {
++        let graphs = if content_rows >= 2 * GRAPH_ROWS {
++            2
++        } else if content_rows > GRAPH_ROWS {
++            1
++        } else {
++            0
++        };
++        for row in rows.iter().take(graphs) {
++            lines.extend(graph(row));
++            next += 1;
++        }
++    }
++    for row in rows.iter().skip(next) {
++        if lines.len() > content_rows {
++            break;
++        }
++        lines.push(render_line_to_string(|w| draw_sparkline_row(w, row, panel_width)));
++    }
++    while lines.len() < height - 1 {
++        lines.push(render_line_to_string(|w| {
++            print_colored_text(w, "\u{2502} ", ThemeConfig::accent_color(), None, None);
++            print_colored_text(w, &" ".repeat(content_width), Color::White, None, None);
++            print_colored_text(w, " \u{2502}", ThemeConfig::accent_color(), None, None);
++        }));
++    }
++    lines.truncate(height - 1);
++    lines.push(render_line_to_string(|w| draw_bottom_border(w, panel_width)));
++    lines
++}
++
 +/// Render the NPU box.
 +fn render_npu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) -> Vec<String> {
 +    let rows = build_npu_rows(state);
@@ -652,7 +804,7 @@ index e470c6a..396c902 100644
  /// Helper: render a drawing function into a String (no trailing newline).
  fn render_line_to_string<F>(f: F) -> String
  where
-@@ -419,13 +872,33 @@ fn build_rows(state: &AppState, is_apple: bool, has_ane: bool, has_npu: bool) ->
+@@ -419,13 +1021,33 @@ fn build_rows(state: &AppState, is_apple: bool, has_ane: bool, has_npu: bool) ->
      //    is the summed enforced per-GPU limits (package power is summed across
      //    all GPUs), else a nice-rounded peak. The soft min span and grid step
      //    scale with that ceiling.
@@ -690,7 +842,7 @@ index e470c6a..396c902 100644
      let power_rng = soft_range(
          &power_history,
          power_soft_min_span(power_ceiling),
-@@ -450,8 +923,7 @@ fn build_rows(state: &AppState, is_apple: bool, has_ane: bool, has_npu: bool) ->
+@@ -450,8 +1072,7 @@ fn build_rows(state: &AppState, is_apple: bool, has_ane: bool, has_npu: bool) ->
  // Drawing helpers (write to buffer, no trailing \r\n)
  // ---------------------------------------------------------------------------
  
@@ -700,7 +852,7 @@ index e470c6a..396c902 100644
      let inner_width = panel_width.saturating_sub(2); // 2 corner chars (no left margin, same as the CPU panel)
      let title_space = 1 + title.len() + 1;
      let dashes = inner_width.saturating_sub(title_space + 1);
-@@ -536,7 +1008,9 @@ const COMPACT_LABEL_WIDTH: usize = 4;
+@@ -536,7 +1157,9 @@ const COMPACT_LABEL_WIDTH: usize = 4;
  /// Latest-value column width in a compact half-cell (fits `1400.0W`, `100.0%`).
  const COMPACT_VALUE_WIDTH: usize = 7;
  /// Scale-badge column width in a compact half-cell (fits `0-100`, `0-350`).
@@ -711,7 +863,7 @@ index e470c6a..396c902 100644
  
  /// Render the GPU Util metric as a stacked multi-row history graph on a fixed
  /// `0..100` axis. Returns [`GRAPH_ROWS`] line strings (no trailing newline),
-@@ -550,7 +1024,7 @@ fn draw_gpu_util_graph(util: &SparklineRow, panel_width: usize) -> Vec<String> {
+@@ -550,7 +1173,7 @@ fn draw_gpu_util_graph(util: &SparklineRow, panel_width: usize) -> Vec<String> {
          util.color,
          ThemeConfig::accent_color(),
          content_width,
@@ -720,7 +872,7 @@ index e470c6a..396c902 100644
          "0-100",
      )
  }
-@@ -562,13 +1036,20 @@ fn draw_gpu_util_graph(util: &SparklineRow, panel_width: usize) -> Vec<String> {
+@@ -562,13 +1185,20 @@ fn draw_gpu_util_graph(util: &SparklineRow, panel_width: usize) -> Vec<String> {
  /// width math is saturating and stays panic-free at narrow widths.
  fn draw_compact_pair<W: Write>(stdout: &mut W, pair: &[SparklineRow], panel_width: usize) {
      let content_width = panel_width.saturating_sub(4);
@@ -743,7 +895,7 @@ index e470c6a..396c902 100644
      used += draw_compact_cell(stdout, pair.get(1), second_budget);
  
      let pad = content_width.saturating_sub(used);
-@@ -1291,4 +1772,128 @@ mod tests {
+@@ -1291,4 +1921,169 @@ mod tests {
              render_combined_activity_panel(&mut buf2, &no_gpu, &cpu, w, r);
          }
      }
@@ -870,6 +1022,47 @@ index e470c6a..396c902 100644
 +        assert!(aggregate.contains("Util 95.0%"), "{aggregate}");
 +    }
 +
++    /// PC3 local patch: with the 2 x 2 device grid the left half is filled by
++    /// the CPU panel plus a System box: every line keeps the full width, no
++    /// line starts with a blank left half, and the panel is no taller.
++    #[test]
++    fn system_box_fills_the_left_half_under_the_device_grid() {
++        let mut state = make_mixed_state(2, true);
++        let mut second_gpu = state.gpu_info[0].clone();
++        second_gpu.uuid = "gpu-1".to_string();
++        state.gpu_info.insert(1, second_gpu);
++        for i in 0..20 {
++            state.system_memory_history.push_back(14.0 + i as f64 * 0.1);
++            state.cpu_temperature_history.push_back(35.0);
++        }
++        let cpu = vec![make_standard_cpu(48)];
++        state.cpu_info = cpu.clone();
++        for (width, rows) in [(250usize, 66u16), (200, 45), (200, 30), (150, 60)] {
++            let mut buf: Vec<u8> = Vec::new();
++            render_combined_activity_panel(&mut buf, &state, &cpu, width, rows);
++            let out = String::from_utf8(buf).unwrap();
++            let lines: Vec<&str> = out.split("\r\n").filter(|l| !l.is_empty()).collect();
++            let right = width - width / 2;
++            let case = format!("{width}x{rows}");
++            let accel = accelerator_panel_lines(&state, width as u16, rows) as usize;
++            let cpu_h = activity_panel::panel_height(&cpu, width as u16, rows) as usize;
++            assert_eq!(lines.len(), accel.max(cpu_h), "{case}");
++            // A blank block of 3+ rows under the CPU panel gets the box (this
++            // also covers the aggregate boxes in single-row mode: 6 vs 3).
++            let filled = accel >= cpu_h + SYSTEM_BOX_MIN_LINES;
++            assert_eq!(out.contains("System"), filled, "{case}");
++            for line in &lines {
++                assert_eq!(visible_width(line), width, "{case}: {line:?}");
++                if filled {
++                    assert!(!line.starts_with(&" ".repeat(width / 2)), "{case}: blank left half {line:?}");
++                }
++            }
++            let gridded = device_grid(&state, right, rows).is_some_and(|(r, _)| r == 2);
++            if gridded && rows >= 35 {
++                assert!(out.contains("RAM 15.9%") && out.contains("Accel Pwr"), "{case}");
++            }
++        }
++    }
  }
 +
 diff --git a/src/ui/layout.rs b/src/ui/layout.rs
