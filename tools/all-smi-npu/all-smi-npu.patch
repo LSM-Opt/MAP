@@ -1,3 +1,36 @@
+diff --git a/src/app_state.rs b/src/app_state.rs
+index 4cde0f6..904dc6e 100644
+--- a/src/app_state.rs
++++ b/src/app_state.rs
+@@ -310,6 +310,16 @@ pub struct AppState {
+     /// Mean DLA utilization (%) across GPU rows that carry a DLA (Jetson,
+     /// RTX Spark N1X NPU; issue #459).
+     pub dla_utilization_history: VecDeque<f64>,
++    /// PC3 local patch (2026-12-07): when a host has both NPUs and other
++    /// accelerators, the GPU Metrics panel and the histories above cover the
++    /// other accelerators only and NPUs get their own NPU Metrics panel fed by
++    /// these. `gpu_power_history` is the GPU panel's power in that split case
++    /// (`package_power_history` stays the all-accelerator total of the header).
++    pub npu_utilization_history: VecDeque<f64>,
++    pub npu_memory_history: VecDeque<f64>,
++    pub npu_temperature_history: VecDeque<f64>,
++    pub npu_power_history: VecDeque<f64>,
++    pub gpu_power_history: VecDeque<f64>,
+     pub cpu_utilization_history: VecDeque<f64>,
+     pub system_memory_history: VecDeque<f64>,
+     pub cpu_temperature_history: VecDeque<f64>,
+@@ -522,6 +532,11 @@ impl AppState {
+             package_power_history: VecDeque::new(),
+             ane_power_history: VecDeque::new(),
+             dla_utilization_history: VecDeque::new(),
++            npu_utilization_history: VecDeque::new(),
++            npu_memory_history: VecDeque::new(),
++            npu_temperature_history: VecDeque::new(),
++            npu_power_history: VecDeque::new(),
++            gpu_power_history: VecDeque::new(),
+             cpu_utilization_history: VecDeque::new(),
+             system_memory_history: VecDeque::new(),
+             cpu_temperature_history: VecDeque::new(),
 diff --git a/src/device/process_list.rs b/src/device/process_list.rs
 index 9d585b5..3151cb8 100644
 --- a/src/device/process_list.rs
@@ -94,6 +127,438 @@ index 9d585b5..3151cb8 100644
      #[test]
      fn multi_gpu_pid_preserved_as_multiple_rows() {
          let all_processes = vec![process(123, "GPU", 0, true)];
+diff --git a/src/ui/gpu_sparkline_panel.rs b/src/ui/gpu_sparkline_panel.rs
+index e470c6a..f172601 100644
+--- a/src/ui/gpu_sparkline_panel.rs
++++ b/src/ui/gpu_sparkline_panel.rs
+@@ -132,8 +132,8 @@ pub fn render_combined_activity_panel<W: Write>(
+     let cpu_history: Vec<f64> = state.cpu_utilization_history.iter().copied().collect();
+     let left_lines = render_cpu_lines(cpu_info, &cpu_history, width, terminal_rows);
+ 
+-    // Render right half (GPU) into line buffer
+-    let right_lines = render_gpu_lines(state, right_width, terminal_rows);
++    // Render right half (GPU, and NPU when present) into line buffer
++    let right_lines = render_accelerator_lines(state, right_width, terminal_rows);
+ 
+     // Determine total lines needed (max of both halves)
+     let total_lines = left_lines.len().max(right_lines.len());
+@@ -201,16 +201,26 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
+     let ane = show_ane_row(state);
+     let npu = show_npu_row(state);
+     let rows = build_rows(state, is_apple, ane, npu);
++    render_metrics_box("GPU Metrics", &rows, panel_width, terminal_rows)
++}
+ 
++/// Draw one bordered metrics box: the first row as the multi-row graph (or a
++/// single-row sparkline), the rest as compact pairs (or single rows).
++fn render_metrics_box(
++    title: &str,
++    rows: &[SparklineRow],
++    panel_width: usize,
++    terminal_rows: u16,
++) -> Vec<String> {
+     let mut lines: Vec<String> = Vec::with_capacity(rows.len() + 2);
+ 
+     // Top border
+     lines.push(render_line_to_string(|w| {
+-        draw_top_border(w, panel_width);
++        draw_top_border(w, title, panel_width);
+     }));
+ 
+     if use_multirow_graphs(terminal_rows) {
+-        // GPU Util (row 0) becomes a multi-row history graph.
++        // Row 0 (utilization) becomes a multi-row history graph.
+         if let Some(util) = rows.first() {
+             lines.extend(draw_gpu_util_graph(util, panel_width));
+         }
+@@ -223,7 +233,7 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
+         }
+     } else {
+         // Content rows (one single-row sparkline per metric).
+-        for row in &rows {
++        for row in rows {
+             lines.push(render_line_to_string(|w| {
+                 draw_sparkline_row(w, row, panel_width);
+             }));
+@@ -238,6 +248,201 @@ fn render_gpu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) ->
+     lines
+ }
+ 
++// ---------------------------------------------------------------------------
++// PC3 local patch (2026-12-07): NPU Metrics panel
++//
++// Upstream averages every accelerator row, NPUs included, into "GPU Metrics".
++// When a host has NPUs next to other accelerators, the aggregator now keeps
++// the GPU histories for the other accelerators and fills NPU histories (see
++// `AppState::npu_utilization_history`), and the right half of the Activity
++// panel shows a "GPU Metrics" and an "NPU Metrics" box: side by side when
++// each box gets at least `MIN_SIDE_BY_SIDE_WIDTH` columns, stacked otherwise.
++// A host with NPUs only shows the NPU box alone. The NPU box has the same row
++// shape as the GPU box (Util graph, Mem + Temp, Power), so side by side the
++// Activity panel keeps its height.
++// ---------------------------------------------------------------------------
++
++/// Narrowest box for side-by-side GPU and NPU boxes: a single-row sparkline
++/// needs label, value and badge columns plus a few sparkline cells.
++const MIN_SIDE_BY_SIDE_WIDTH: usize = 40;
++
++/// Whether any accelerator row is an NPU.
++fn has_npu_devices(state: &AppState) -> bool {
++    state.gpu_info.iter().any(|gpu| gpu.device_type == "NPU")
++}
++
++/// Whether any accelerator row is not an NPU.
++fn has_other_accelerators(state: &AppState) -> bool {
++    state.gpu_info.iter().any(|gpu| gpu.device_type != "NPU")
++}
++
++/// Whether the NPUs are split out of the GPU box into their own box.
++fn npus_split_out(state: &AppState) -> bool {
++    has_npu_devices(state) && has_other_accelerators(state)
++}
++
++/// Content rows of the NPU box (excluding borders): Util, Mem, Temp, Power.
++fn npu_content_rows(terminal_rows: u16) -> usize {
++    let metric_rows = 4;
++    if use_multirow_graphs(terminal_rows) {
++        GRAPH_ROWS + (metric_rows - 1usize).div_ceil(2)
++    } else {
++        metric_rows
++    }
++}
++
++/// Total terminal rows of the accelerator half of the Activity panel,
++/// borders included, for [`LayoutCalculator`](crate::ui::layout::LayoutCalculator).
++/// Mirrors [`render_accelerator_lines`] for the same `cols` and `rows`.
++pub fn accelerator_panel_lines(state: &AppState, cols: u16, terminal_rows: u16) -> u16 {
++    if state.gpu_info.is_empty() {
++        return 0;
++    }
++    let npu_box = if has_npu_devices(state) {
++        npu_content_rows(terminal_rows) + 2
++    } else {
++        0
++    };
++    let gpu_box = if has_npu_devices(state) && !has_other_accelerators(state) {
++        0
++    } else {
++        gpu_content_rows(state, terminal_rows) + 2
++    };
++    let right_width = cols as usize - cols as usize / 2;
++    let lines = if gpu_box > 0 && npu_box > 0 && right_width / 2 < MIN_SIDE_BY_SIDE_WIDTH {
++        gpu_box + npu_box
++    } else {
++        gpu_box.max(npu_box)
++    };
++    lines as u16
++}
++
++/// Render the right half of the Activity panel: the GPU box, the NPU box, or
++/// both (side by side when wide enough, else stacked).
++fn render_accelerator_lines(state: &AppState, right_width: usize, terminal_rows: u16) -> Vec<String> {
++    if state.gpu_info.is_empty() {
++        return Vec::new();
++    }
++    if !has_npu_devices(state) {
++        return render_gpu_lines(state, right_width, terminal_rows);
++    }
++    if !has_other_accelerators(state) {
++        return render_npu_lines(state, right_width, terminal_rows);
++    }
++
++    let gpu_width = right_width / 2;
++    if gpu_width < MIN_SIDE_BY_SIDE_WIDTH {
++        let mut lines = render_gpu_lines(state, right_width, terminal_rows);
++        lines.extend(render_npu_lines(state, right_width, terminal_rows));
++        return lines;
++    }
++    let npu_width = right_width - gpu_width;
++    let gpu_lines = render_gpu_lines(state, gpu_width, terminal_rows);
++    let npu_lines = render_npu_lines(state, npu_width, terminal_rows);
++    let total = gpu_lines.len().max(npu_lines.len());
++    (0..total)
++        .map(|i| {
++            let left = gpu_lines
++                .get(i)
++                .cloned()
++                .unwrap_or_else(|| " ".repeat(gpu_width));
++            let right = npu_lines.get(i).cloned().unwrap_or_default();
++            left + &right
++        })
++        .collect()
++}
++
++/// Render the NPU box.
++fn render_npu_lines(state: &AppState, panel_width: usize, terminal_rows: u16) -> Vec<String> {
++    let rows = build_npu_rows(state);
++    render_metrics_box("NPU Metrics", &rows, panel_width, terminal_rows)
++}
++
++/// NPU rows: mean utilization, mean memory use, mean temperature, summed power.
++fn build_npu_rows(state: &AppState) -> Vec<SparklineRow> {
++    let npus: Vec<crate::device::GpuInfo> = state
++        .gpu_info
++        .iter()
++        .filter(|gpu| gpu.device_type == "NPU")
++        .cloned()
++        .collect();
++    let count = npus.len();
++    let mut rows = Vec::with_capacity(4);
++
++    let util: Vec<f64> = state.npu_utilization_history.iter().copied().collect();
++    let latest_util = util.last().copied().unwrap_or(0.0);
++    let util_range = soft_range(&util, PERCENT_SOFT_MIN_SPAN, PERCENT_SOFT_GRID, PERCENT_DOMAIN);
++    rows.push(SparklineRow {
++        label: "NPU Util",
++        short_label: "NPU",
++        color: ThemeConfig::accelerator_color(),
++        latest_str: format!("{latest_util:.1}%"),
++        min_max_str: scale_badge(util_range.0, util_range.1),
++        history: util,
++        range: Some(util_range),
++        badge: None,
++    });
++
++    let mem: Vec<f64> = state.npu_memory_history.iter().copied().collect();
++    let latest_mem = mem.last().copied().unwrap_or(0.0);
++    let mem_range = soft_range(&mem, PERCENT_SOFT_MIN_SPAN, PERCENT_SOFT_GRID, PERCENT_DOMAIN);
++    rows.push(SparklineRow {
++        label: "NPU Mem",
++        short_label: "Mem",
++        color: ThemeConfig::memory_color(),
++        latest_str: format!("{latest_mem:.1}%"),
++        min_max_str: scale_badge(mem_range.0, mem_range.1),
++        history: mem,
++        range: Some(mem_range),
++        badge: None,
++    });
++
++    let temp: Vec<f64> = state.npu_temperature_history.iter().copied().collect();
++    let latest_temp = temp.last().copied().unwrap_or(0.0);
++    let temp_ceiling = temp_range(npus.first()).1;
++    let temp_rng = soft_range(&temp, TEMP_SOFT_MIN_SPAN, TEMP_SOFT_GRID, (0.0, temp_ceiling));
++    rows.push(SparklineRow {
++        label: "NPU Temp",
++        short_label: "Temp",
++        color: ThemeConfig::thermal_color(),
++        latest_str: format!("{latest_temp:.0}\u{00B0}C"),
++        min_max_str: scale_badge(temp_rng.0, temp_rng.1),
++        history: temp,
++        range: Some(temp_rng),
++        badge: None,
++    });
++
++    let power_w = state
++        .npu_power_history
++        .back()
++        .copied()
++        .unwrap_or_else(|| crate::metrics::gpu_readings::total_power_watts(&npus));
++    let power: Vec<f64> = if state.npu_power_history.is_empty() {
++        vec![power_w]
++    } else {
++        state.npu_power_history.iter().copied().collect()
++    };
++    let power_ceiling = power_range(&npus, &power).1;
++    let power_rng = soft_range(
++        &power,
++        power_soft_min_span(power_ceiling),
++        power_soft_grid(power_ceiling),
++        (0.0, power_ceiling),
++    );
++    rows.push(SparklineRow {
++        label: if count > 1 { "NPU Power" } else { "NPU Pwr" },
++        short_label: "Pwr",
++        color: ThemeConfig::power_color(),
++        latest_str: format!("{power_w:.1}W"),
++        min_max_str: scale_badge(power_rng.0, power_rng.1),
++        history: power,
++        range: Some(power_rng),
++        badge: None,
++    });
++
++    rows
++}
++
+ /// Helper: render a drawing function into a String (no trailing newline).
+ fn render_line_to_string<F>(f: F) -> String
+ where
+@@ -419,13 +624,33 @@ fn build_rows(state: &AppState, is_apple: bool, has_ane: bool, has_npu: bool) ->
+     //    is the summed enforced per-GPU limits (package power is summed across
+     //    all GPUs), else a nice-rounded peak. The soft min span and grid step
+     //    scale with that ceiling.
+-    let power_w = package_power(state, is_apple);
+-    let power_history: Vec<f64> = if state.package_power_history.is_empty() {
++    // PC3 local patch: with the NPUs in their own box, this row covers the
++    // other accelerators only (`gpu_power_history`); otherwise upstream.
++    let split = npus_split_out(state);
++    let power_devices: Vec<crate::device::GpuInfo> = if split {
++        state
++            .gpu_info
++            .iter()
++            .filter(|gpu| gpu.device_type != "NPU")
++            .cloned()
++            .collect()
++    } else {
++        state.gpu_info.clone()
++    };
++    let (power_w, source_history) = if split {
++        (
++            crate::metrics::gpu_readings::total_power_watts(&power_devices),
++            &state.gpu_power_history,
++        )
++    } else {
++        (package_power(state, is_apple), &state.package_power_history)
++    };
++    let power_history: Vec<f64> = if source_history.is_empty() {
+         vec![power_w]
+     } else {
+-        state.package_power_history.iter().copied().collect()
++        source_history.iter().copied().collect()
+     };
+-    let power_ceiling = power_range(&state.gpu_info, &power_history).1;
++    let power_ceiling = power_range(&power_devices, &power_history).1;
+     let power_rng = soft_range(
+         &power_history,
+         power_soft_min_span(power_ceiling),
+@@ -450,8 +675,7 @@ fn build_rows(state: &AppState, is_apple: bool, has_ane: bool, has_npu: bool) ->
+ // Drawing helpers (write to buffer, no trailing \r\n)
+ // ---------------------------------------------------------------------------
+ 
+-fn draw_top_border<W: Write>(stdout: &mut W, panel_width: usize) {
+-    let title = "GPU Metrics";
++fn draw_top_border<W: Write>(stdout: &mut W, title: &str, panel_width: usize) {
+     let inner_width = panel_width.saturating_sub(2); // 2 corner chars (no left margin, same as the CPU panel)
+     let title_space = 1 + title.len() + 1;
+     let dashes = inner_width.saturating_sub(title_space + 1);
+@@ -536,7 +760,9 @@ const COMPACT_LABEL_WIDTH: usize = 4;
+ /// Latest-value column width in a compact half-cell (fits `1400.0W`, `100.0%`).
+ const COMPACT_VALUE_WIDTH: usize = 7;
+ /// Scale-badge column width in a compact half-cell (fits `0-100`, `0-350`).
+-const COMPACT_BADGE_WIDTH: usize = 5;
++/// PC3 local patch: 7 instead of 5, so `80-100` / `75-150` / `200-600` are not
++/// cut to `80-10` / `75-15`; the sparkline gives up the two columns.
++const COMPACT_BADGE_WIDTH: usize = 7;
+ 
+ /// Render the GPU Util metric as a stacked multi-row history graph on a fixed
+ /// `0..100` axis. Returns [`GRAPH_ROWS`] line strings (no trailing newline),
+@@ -562,13 +788,20 @@ fn draw_gpu_util_graph(util: &SparklineRow, panel_width: usize) -> Vec<String> {
+ /// width math is saturating and stays panic-free at narrow widths.
+ fn draw_compact_pair<W: Write>(stdout: &mut W, pair: &[SparklineRow], panel_width: usize) {
+     let content_width = panel_width.saturating_sub(4);
+-    let first_budget = content_width / 2;
+-    let second_budget = content_width - first_budget;
++    // PC3 local patch: one blank column between the two cells, so a full-width
++    // badge of the first cell does not run into the second label (`40-65Temp`).
++    let gap = usize::from(content_width >= 2);
++    let first_budget = (content_width - gap) / 2;
++    let second_budget = content_width - gap - first_budget;
+ 
+     print_colored_text(stdout, "\u{2502} ", ThemeConfig::accent_color(), None, None);
+ 
+     let mut used = 0usize;
+     used += draw_compact_cell(stdout, pair.first(), first_budget);
++    if gap > 0 {
++        print_colored_text(stdout, " ", Color::White, None, None);
++        used += gap;
++    }
+     used += draw_compact_cell(stdout, pair.get(1), second_budget);
+ 
+     let pad = content_width.saturating_sub(used);
+@@ -1291,4 +1524,77 @@ mod tests {
+             render_combined_activity_panel(&mut buf2, &no_gpu, &cpu, w, r);
+         }
+     }
++
++    /// PC3 local patch: a GPU host with `npus` NPU rows (or NPUs only).
++    fn make_mixed_state(npus: usize, with_gpu: bool) -> AppState {
++        let mut state = make_nvidia_state();
++        let template = state.gpu_info[0].clone();
++        if !with_gpu {
++            state.gpu_info.clear();
++        }
++        for i in 0..npus {
++            let mut npu = template.clone();
++            npu.uuid = format!("npu-{i}");
++            npu.name = "RBLN-CA22".to_string();
++            npu.device_type = "NPU".to_string();
++            npu.detail = HashMap::new();
++            npu.frequency = 0;
++            npu.power_consumption = 60.0;
++            state.gpu_info.push(npu);
++        }
++        for i in 0..20 {
++            state.npu_utilization_history.push_back(i as f64 * 4.0);
++            state.npu_memory_history.push_back(53.0);
++            state.npu_temperature_history.push_back(45.0 + i as f64);
++            state.npu_power_history.push_back(110.0 + i as f64);
++            state.gpu_power_history.push_back(300.0);
++        }
++        state
++    }
++
++    /// PC3 local patch: the accelerator half has exactly the height the layout
++    /// reserves and every line fills the half, for every layout (GPU + NPU
++    /// boxes side by side or stacked, NPU only, GPU only).
++    #[test]
++    fn npu_box_height_and_width_match_layout() {
++        for (npus, with_gpu) in [(2, true), (2, false), (0, true), (3, true)] {
++            let state = make_mixed_state(npus, with_gpu);
++            for cols in [100u16, 159, 160, 200, 250, 320] {
++                for rows in [30u16, 60] {
++                    let right = cols as usize - cols as usize / 2;
++                    let lines = render_accelerator_lines(&state, right, rows);
++                    let case = format!("npus {npus} gpu {with_gpu} {cols}x{rows}");
++                    assert_eq!(
++                        lines.len(),
++                        accelerator_panel_lines(&state, cols, rows) as usize,
++                        "{case}"
++                    );
++                    for line in &lines {
++                        assert_eq!(visible_width(line), right, "{case}: {line:?}");
++                    }
++                    let text = lines.join("\n");
++                    assert_eq!(text.contains("NPU Metrics"), npus > 0, "{case}");
++                    assert_eq!(text.contains("GPU Metrics"), with_gpu, "{case}");
++                }
++            }
++        }
++    }
++
++    /// PC3 local patch: where the aggregate boxes are used side by side
++    /// (single-row mode here), the NPU box shares the GPU box's rows.
++    #[test]
++    fn side_by_side_npu_box_keeps_the_panel_height() {
++        let mixed = make_mixed_state(2, true);
++        let gpu_only = make_nvidia_state();
++        assert_eq!(
++            accelerator_panel_lines(&mixed, 200, 30),
++            accelerator_panel_lines(&gpu_only, 200, 30)
++        );
++        let text = render_npu_lines(&mixed, 100, 30).join("\n");
++        for label in ["NPU Util", "NPU Mem", "NPU Temp", "NPU Power", "76.0%", "53.0%", "64\u{00B0}C", "129.0W"] {
++            assert!(text.contains(label), "missing {label}");
++        }
++    }
++
+ }
++
+diff --git a/src/ui/layout.rs b/src/ui/layout.rs
+index ec07ecb..c5f8649 100644
+--- a/src/ui/layout.rs
++++ b/src/ui/layout.rs
+@@ -75,9 +75,9 @@ impl LayoutCalculator {
+             // mode decision (`use_multirow_graphs`) as the renderer, so the
+             // reserved height always matches the emitted line count.
+             let cpu_lines = activity_panel::panel_height(&state.cpu_info, cols, rows);
+-            let gpu_content = gpu_sparkline_panel::gpu_content_rows(state, rows) as u16;
+-            // GPU panel has top+bottom borders (+2) when it has content
+-            let gpu_lines = if gpu_content > 0 { gpu_content + 2 } else { 0 };
++            // PC3 local patch: GPU box, NPU box or both, borders included
++            // (stacked boxes on narrow terminals add up).
++            let gpu_lines = gpu_sparkline_panel::accelerator_panel_lines(state, cols, rows);
+             cpu_lines.max(gpu_lines)
+         } else {
+             0
 diff --git a/src/ui/local_details.rs b/src/ui/local_details.rs
 index 01d8f07..e87810b 100644
 --- a/src/ui/local_details.rs
@@ -546,6 +1011,211 @@ index b705604..6908fa6 100644
 +        assert!(diagnostic_rows(&gpu).is_empty());
 +    }
 +}
+diff --git a/src/view/data_collection/aggregator.rs b/src/view/data_collection/aggregator.rs
+index ee69ec8..8f10358 100644
+--- a/src/view/data_collection/aggregator.rs
++++ b/src/view/data_collection/aggregator.rs
+@@ -16,6 +16,7 @@ use std::time::Instant;
+ 
+ use crate::app_state::AppState;
+ use crate::common::config::AppConfig;
++use crate::device::GpuInfo;
+ use crate::metrics::energy::EnergyKey;
+ 
+ /// Aggregates data from multiple sources and manages history tracking
+@@ -182,24 +183,67 @@ impl DataAggregator {
+         if has_gpu_data
+             && (state.gpu_info.iter().any(|gpu| gpu.total_memory > 0) || is_apple_silicon)
+         {
++            // PC3 local patch (2026-12-07): when NPUs sit next to other
++            // accelerators, the GPU histories cover the other accelerators
++            // only and the NPUs feed their own histories (NPU Metrics panel).
++            // A host with NPUs only keeps the upstream all-device GPU history.
++            let (npu_devices, other_devices): (Vec<GpuInfo>, Vec<GpuInfo>) = state
++                .gpu_info
++                .iter()
++                .cloned()
++                .partition(|gpu| gpu.device_type == "NPU");
++            let split_npus = !npu_devices.is_empty() && !other_devices.is_empty();
++            let gpu_devices: &[GpuInfo] = if split_npus {
++                &other_devices
++            } else {
++                &state.gpu_info
++            };
++
+             // Skip the cycle's GPU samples entirely when nothing reported,
+             // rather than pushing a fabricated 0 into the history graphs.
+-            let avg_utilization = crate::metrics::gpu_readings::mean_utilization(&state.gpu_info);
++            let avg_utilization = crate::metrics::gpu_readings::mean_utilization(gpu_devices);
+ 
+-            let avg_memory = state
+-                .gpu_info
+-                .iter()
+-                .map(|gpu| {
+-                    if gpu.total_memory > 0 {
+-                        (gpu.used_memory as f64 / gpu.total_memory as f64) * 100.0
+-                    } else {
+-                        0.0
+-                    }
+-                })
+-                .sum::<f64>()
+-                / state.gpu_info.len() as f64;
++            let avg_memory = mean_memory_percent(gpu_devices);
+ 
+-            let avg_temperature = crate::metrics::gpu_readings::mean_temperature(&state.gpu_info);
++            let avg_temperature = crate::metrics::gpu_readings::mean_temperature(gpu_devices);
++
++            if split_npus {
++                state
++                    .gpu_power_history
++                    .push_back(crate::metrics::gpu_readings::total_power_watts(gpu_devices));
++            } else {
++                state.gpu_power_history.clear();
++            }
++            if npu_devices.is_empty() {
++                state.npu_utilization_history.clear();
++                state.npu_memory_history.clear();
++                state.npu_temperature_history.clear();
++                state.npu_power_history.clear();
++            } else {
++                if let Some(util) = crate::metrics::gpu_readings::mean_utilization(&npu_devices) {
++                    state.npu_utilization_history.push_back(util);
++                }
++                state
++                    .npu_memory_history
++                    .push_back(mean_memory_percent(&npu_devices));
++                if let Some(temp) = crate::metrics::gpu_readings::mean_temperature(&npu_devices) {
++                    state.npu_temperature_history.push_back(temp);
++                }
++                state
++                    .npu_power_history
++                    .push_back(crate::metrics::gpu_readings::total_power_watts(&npu_devices));
++            }
++            for history in [
++                &mut state.npu_utilization_history,
++                &mut state.npu_memory_history,
++                &mut state.npu_temperature_history,
++                &mut state.npu_power_history,
++                &mut state.gpu_power_history,
++            ] {
++                if history.len() > AppConfig::HISTORY_MAX_ENTRIES {
++                    history.pop_front();
++                }
++            }
+ 
+             if let Some(util) = avg_utilization {
+                 state.utilization_history.push_back(util);
+@@ -380,6 +424,25 @@ fn detect_apple_silicon(state: &AppState) -> bool {
+     })
+ }
+ 
++/// Mean memory use in percent over `devices` (a device without a total counts
++/// as 0 %, as upstream averaged it). PC3 local patch helper.
++fn mean_memory_percent(devices: &[GpuInfo]) -> f64 {
++    if devices.is_empty() {
++        return 0.0;
++    }
++    devices
++        .iter()
++        .map(|gpu| {
++            if gpu.total_memory > 0 {
++                (gpu.used_memory as f64 / gpu.total_memory as f64) * 100.0
++            } else {
++                0.0
++            }
++        })
++        .sum::<f64>()
++        / devices.len() as f64
++}
++
+ fn current_package_power_watts(state: &AppState) -> f64 {
+     if detect_apple_silicon(state) {
+         state
+@@ -449,4 +512,84 @@ mod tests {
+         assert!(integrator.session_joules(&first) > 0.0);
+         assert!(integrator.session_joules(&second) > integrator.session_joules(&first));
+     }
++
++    /// PC3 local patch: a row of `device_type` with the given utilization,
++    /// memory use (of 16 GiB), temperature and power.
++    fn accel(device_type: &str, util: f64, used_gib: u64, temp: u32, watts: f64) -> GpuInfo {
++        GpuInfo {
++            uuid: format!("{device_type}-{util}"),
++            time: String::new(),
++            name: device_type.to_string(),
++            device_type: device_type.to_string(),
++            host_id: "h".to_string(),
++            hostname: "h".to_string(),
++            instance: "h".to_string(),
++            utilization: util,
++            ane_utilization: 0.0,
++            dla_utilization: None,
++            tensorcore_utilization: None,
++            temperature: temp,
++            used_memory: used_gib << 30,
++            total_memory: 16 << 30,
++            frequency: 0,
++            power_consumption: watts,
++            gpu_core_count: None,
++            temperature_threshold_slowdown: None,
++            temperature_threshold_shutdown: None,
++            temperature_threshold_max_operating: None,
++            temperature_threshold_acoustic: None,
++            performance_state: None,
++            fan_speed_rpm: None,
++            numa_node_id: None,
++            gsp_firmware_mode: None,
++            gsp_firmware_version: None,
++            nvlink_remote_devices: Vec::new(),
++            gpm_metrics: None,
++            detail: std::collections::HashMap::new(),
++        }
++    }
++
++    /// PC3 local patch: with GPUs and NPUs, the GPU histories cover the GPUs
++    /// only, the NPU histories the NPUs, and the header's package power stays
++    /// the all-accelerator total.
++    #[test]
++    fn npus_get_their_own_history_next_to_gpus() {
++        let mut state = AppState::new();
++        state.gpu_info = vec![
++            accel("GPU", 80.0, 8, 70, 400.0),
++            accel("NPU", 90.0, 4, 50, 60.0),
++            accel("NPU", 70.0, 12, 60, 50.0),
++        ];
++        DataAggregator::new().update_utilization_history(&mut state);
++        assert_eq!(state.utilization_history.back(), Some(&80.0));
++        assert_eq!(state.memory_history.back(), Some(&50.0));
++        assert_eq!(state.temperature_history.back(), Some(&70.0));
++        assert_eq!(state.gpu_power_history.back(), Some(&400.0));
++        assert_eq!(state.package_power_history.back(), Some(&510.0));
++        assert_eq!(state.npu_utilization_history.back(), Some(&80.0));
++        assert_eq!(state.npu_memory_history.back(), Some(&50.0));
++        assert_eq!(state.npu_temperature_history.back(), Some(&55.0));
++        assert_eq!(state.npu_power_history.back(), Some(&110.0));
++    }
++
++    /// PC3 local patch: without NPUs nothing changes, and a host with NPUs
++    /// only keeps the upstream all-device GPU history.
++    #[test]
++    fn hosts_without_a_mix_keep_the_upstream_history() {
++        let mut gpus = AppState::new();
++        gpus.gpu_info = vec![accel("GPU", 80.0, 8, 70, 400.0), accel("GPU", 40.0, 4, 50, 200.0)];
++        DataAggregator::new().update_utilization_history(&mut gpus);
++        assert_eq!(gpus.utilization_history.back(), Some(&60.0));
++        assert!(gpus.npu_utilization_history.is_empty());
++        assert!(gpus.gpu_power_history.is_empty());
++
++        let mut npus = AppState::new();
++        npus.gpu_info = vec![accel("NPU", 90.0, 4, 50, 60.0), accel("NPU", 70.0, 12, 60, 50.0)];
++        DataAggregator::new().update_utilization_history(&mut npus);
++        assert_eq!(npus.utilization_history.back(), Some(&80.0));
++        assert_eq!(npus.npu_utilization_history.back(), Some(&80.0));
++        assert!(npus.gpu_power_history.is_empty());
++    }
++
+ }
++
 diff --git a/src/view/data_collection/local_collector.rs b/src/view/data_collection/local_collector.rs
 index 0e42db4..ab8fdb9 100644
 --- a/src/view/data_collection/local_collector.rs
@@ -583,3 +1253,44 @@ index 0e42db4..ab8fdb9 100644
  
          // Update tracked PIDs for next cycle (after truncation to top N)
          let new_tracked_pids: Vec<sysinfo::Pid> = all_processes
+diff --git a/src/view/render_snapshot.rs b/src/view/render_snapshot.rs
+index 7ce61eb..ffd51ae 100644
+--- a/src/view/render_snapshot.rs
++++ b/src/view/render_snapshot.rs
+@@ -120,6 +120,12 @@ pub struct RenderSnapshot {
+     pub package_power_history: Vec<f64>,
+     pub ane_power_history: Vec<f64>,
+     pub dla_utilization_history: Vec<f64>,
++    // PC3 local patch: NPU Metrics panel and GPU-only power (see AppState).
++    pub npu_utilization_history: Vec<f64>,
++    pub npu_memory_history: Vec<f64>,
++    pub npu_temperature_history: Vec<f64>,
++    pub npu_power_history: Vec<f64>,
++    pub gpu_power_history: Vec<f64>,
+     pub cpu_utilization_history: Vec<f64>,
+     pub system_memory_history: Vec<f64>,
+     pub cpu_temperature_history: Vec<f64>,
+@@ -250,6 +256,11 @@ impl RenderSnapshot {
+             package_power_history: state.package_power_history.iter().copied().collect(),
+             ane_power_history: state.ane_power_history.iter().copied().collect(),
+             dla_utilization_history: state.dla_utilization_history.iter().copied().collect(),
++            npu_utilization_history: state.npu_utilization_history.iter().copied().collect(),
++            npu_memory_history: state.npu_memory_history.iter().copied().collect(),
++            npu_temperature_history: state.npu_temperature_history.iter().copied().collect(),
++            npu_power_history: state.npu_power_history.iter().copied().collect(),
++            gpu_power_history: state.gpu_power_history.iter().copied().collect(),
+             cpu_utilization_history: state.cpu_utilization_history.iter().copied().collect(),
+             system_memory_history: state.system_memory_history.iter().copied().collect(),
+             cpu_temperature_history: state.cpu_temperature_history.iter().copied().collect(),
+@@ -362,6 +373,11 @@ impl RenderSnapshot {
+         state.package_power_history = self.package_power_history.iter().copied().collect();
+         state.ane_power_history = self.ane_power_history.iter().copied().collect();
+         state.dla_utilization_history = self.dla_utilization_history.iter().copied().collect();
++        state.npu_utilization_history = self.npu_utilization_history.iter().copied().collect();
++        state.npu_memory_history = self.npu_memory_history.iter().copied().collect();
++        state.npu_temperature_history = self.npu_temperature_history.iter().copied().collect();
++        state.npu_power_history = self.npu_power_history.iter().copied().collect();
++        state.gpu_power_history = self.gpu_power_history.iter().copied().collect();
+         state.cpu_utilization_history = self.cpu_utilization_history.iter().copied().collect();
+         state.system_memory_history = self.system_memory_history.iter().copied().collect();
+         state.cpu_temperature_history = self.cpu_temperature_history.iter().copied().collect();
