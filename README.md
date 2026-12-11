@@ -1,3 +1,8 @@
+<p align="right">
+  <a href="README.md"><img alt="English" src="https://img.shields.io/badge/English-1f6feb?style=for-the-badge"></a>
+  <a href="README.ko.md"><img alt="한국어" src="https://img.shields.io/badge/%ED%95%9C%EA%B5%AD%EC%96%B4-8c959f?style=for-the-badge"></a>
+</p>
+
 # MAP: Model Analysis & Planning Engine
 
 MAP analyzes the structure and computational characteristics of very large AI models and plans the code conversion that lets them run efficiently on heterogeneous AI accelerators.
@@ -257,7 +262,7 @@ To track a P/D request, send `x-unified-vllm-request-id` with a unique 32-charac
 
 ```text
 MAP/
-├── README.md, CONTRIBUTING.md, LICENSE.md, NOTICE.md
+├── README.md, README.ko.md, CONTRIBUTING.md, LICENSE.md, NOTICE.md
 ├── pyproject.toml
 ├── requirements.txt
 ├── configs/
