@@ -40,7 +40,7 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 
 ## 기능과 범위
 
-- **장치 탐색:** `nvidia-smi`, `mobilint-cli`, `rbln-stat`을 조회해 모델을 올리지 않고 장치와 조회 실패를 보고합니다.
+- **장치 탐색:** `nvidia-smi`, `mobilint-cli`, `rbln-smi`(구버전 Rebellions 드라이버에서는 `rbln-stat`)를 조회해 모델을 올리지 않고 장치와 조회 실패를 보고합니다.
 - **자동 또는 명시적 장치 선택:** 기본값(`--idx auto`)은 탐색된 장치 중 사용 가능한 장치를 씁니다. 번호가 붙은 YAML 프로파일(`--idx N`)을 지정할 수도 있습니다. 자동 선택은 장치 사용 가능 여부와 NPU에 필요한 모델 매핑·산출물을 확인하지만, 메모리에 들어가는지 예측하거나 기동 성공을 보장하지는 않습니다.
 - **프로세스 격리:** 선택한 장치마다 엔진 프로세스를 하나씩 띄웁니다. 부모 프로세스는 vLLM, PyTorch, 벤더 가속기 라이브러리를 import하지 않습니다. 엔진 Python 경로는 벤더별로 설정하며, 여러 장치 프로세스가 같은 환경을 공유할 수 있습니다.
 - **HTTP 게이트웨이:** completion, chat completion, 모델 목록, health, status, 엔진별 metrics 엔드포인트를 제공합니다. completion 응답의 `x-unified-vllm-devices`에 선택된 장치가 들어갑니다.
@@ -85,7 +85,7 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 | --- | --- | --- | --- |
 | NVIDIA | `nvidia-smi` | `vllm`, P/D에는 `nixl`도 필요 | 일반 모드는 vLLM `0.11.2`, `0.13.0`, `0.27.1`, `0.28.0`을 허용합니다. P/D는 `0.28.0`만 허용합니다. |
 | Mobilint | `mobilint-cli` | `vllm`, `vllm-mblt` | vLLM `0.11.2`가 필요합니다. 플러그인 버전은 런타임 검사에서 고정하지 않습니다. |
-| Rebellions | `rbln-stat` | `vllm`, `vllm-rbln`, `optimum-rbln`, `rebel-compiler` | 소스는 vLLM `0.13.0` + `vllm-rbln` `0.10.1`을 검증된 조합으로 표시합니다. 다른 조합은 경고를 내고 계속 진행합니다. |
+| Rebellions | `rbln-smi`, 구버전 드라이버는 `rbln-stat` | `vllm`, `vllm-rbln`, `optimum-rbln`, `rebel-compiler` | 소스는 vLLM `0.13.0` + `vllm-rbln` `0.10.1`을 검증된 조합으로 표시합니다. 다른 조합은 경고를 내고 계속 진행합니다. |
 
 패키지가 있고 허용된 버전이라고 해서 특정 모델, 드라이버, 가속기 조합이 동작한다는 뜻은 아닙니다. 대상 호스트에서 전체 환경을 검증하세요.
 

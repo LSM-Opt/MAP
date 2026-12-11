@@ -40,7 +40,7 @@ The package version in the source is **0.1.0**. The implementation provides a su
 
 ## Features and scope
 
-- **Device discovery:** Queries `nvidia-smi`, `mobilint-cli`, and `rbln-stat`, reporting devices and probe failures without loading a model.
+- **Device discovery:** Queries `nvidia-smi`, `mobilint-cli`, and `rbln-smi` (`rbln-stat` on older Rebellions drivers), reporting devices and probe failures without loading a model.
 - **Automatic or explicit device selection:** Uses discovered, eligible devices by default (`--idx auto`), or a numbered YAML profile (`--idx N`). Automatic selection checks device availability and required NPU model mappings/artifacts; it does not predict memory fit or guarantee successful startup.
 - **Process isolation:** Starts one engine process per selected device. The parent process does not import vLLM, PyTorch, or vendor accelerator libraries. Engine Python paths are configured per vendor; multiple device processes can share the same environment.
 - **HTTP gateway:** Exposes completion, chat completion, model listing, health, status, and per-engine metrics endpoints. Completion responses include the selected devices in `x-unified-vllm-devices`.
@@ -85,7 +85,7 @@ The following rules come from `unified_vLLM/hetero-runtime/plan.py`; they are ch
 | --- | --- | --- | --- |
 | NVIDIA | `nvidia-smi` | `vllm`; also `nixl` for P/D | Ordinary mode accepts vLLM `0.11.2`, `0.13.0`, `0.27.1`, or `0.28.0`. P/D accepts only `0.28.0`. |
 | Mobilint | `mobilint-cli` | `vllm`, `vllm-mblt` | Requires vLLM `0.11.2`; the plugin version is not pinned by the runtime check. |
-| Rebellions | `rbln-stat` | `vllm`, `vllm-rbln`, `optimum-rbln`, `rebel-compiler` | The source marks vLLM `0.13.0` + `vllm-rbln` `0.10.1` as verified. Other pairs produce a warning and continue. |
+| Rebellions | `rbln-smi`, or `rbln-stat` on older drivers | `vllm`, `vllm-rbln`, `optimum-rbln`, `rebel-compiler` | The source marks vLLM `0.13.0` + `vllm-rbln` `0.10.1` as verified. Other pairs produce a warning and continue. |
 
 Package presence and an accepted version do not establish that a particular model, driver, or accelerator combination will work. Validate the complete environment on the target host.
 

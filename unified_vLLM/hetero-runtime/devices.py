@@ -166,6 +166,14 @@ def bytes_to_mib(value):
     return None if number is None else number / 2**20
 
 
+def rebellions_json():
+    """Read a single driver snapshot. Older PC3 drivers ship rbln-stat."""
+    try:
+        return run_command(["rbln-smi", "-j"])
+    except FileNotFoundError:
+        return run_command(["rbln-stat", "--json"])
+
+
 def parse_rebellions(text):
     """Reads the devices list of `rbln-stat --json`. The schema is the one observed on PC3 (KMD
     3.0.0).
@@ -216,7 +224,7 @@ def discover_devices():
                 ])
                 found = visible_nvidia(parse_nvidia(text))
             elif vendor == "rebellions":
-                found = parse_rebellions(run_command(["rbln-stat", "--json"]))
+                found = parse_rebellions(rebellions_json())
             else:
                 listing = run_command(["mobilint-cli", "status", "--list-npus"])
                 for index in parse_mobilint_listing(listing):
