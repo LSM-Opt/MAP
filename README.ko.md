@@ -34,6 +34,7 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 - [온라인 서빙](#온라인-서빙)
 - [Python API](#python-api)
 - [프리필/디코드 분리](#프리필디코드-분리)
+- [장치 모니터링 (all-smi)](#장치-모니터링-all-smi)
 - [제한 사항과 문제 해결](#제한-사항과-문제-해결)
 - [소스 구조](#소스-구조)
 - [기여와 라이선스](#기여와-라이선스)
@@ -248,6 +249,26 @@ Python API에서는 `LLM("Qwen/Qwen3-0.6B", idx=5)`를 씁니다. 오프라인 �
 
 P/D 요청을 추적하려면 `x-unified-vllm-request-id`에 새로 만든 UUID의 `.hex` 값처럼 고유한 32자리 소문자 16진수 값을 넣어 보내세요. 같은 값으로 `/requests/{request_id}/progress`를 조회합니다. 기록되는 이벤트는 `prefill_done`과 `kv_transfer_requested`이며, 뒤의 것은 전송 단계에 들어갔다는 뜻이지 전송 완료가 확인되었다는 뜻이 아닙니다. `done`은 오류를 포함해 처리가 끝났다는 뜻입니다. 기록은 임시이며 완료된 기록은 60초 뒤 만료됩니다. 일반 서빙은 진행 기록을 만들지 않습니다.
 
+## 장치 모니터링 (all-smi)
+
+`unified_vllm all-smi`는 이 호스트의 GPU와 NPU를 [all-smi](https://github.com/lablup/all-smi) 실시간 화면으로 보여 줍니다. `all-smi` 뒤의 인자는 모두 그대로 all-smi에 전달되므로, `unified_vllm all-smi --help`는 all-smi 자체의 옵션을 보여 줍니다.
+
+원본 all-smi 0.28.1은 Rebellions NPU를 이름만 표시하고, NPU 값을 GPU 패널 평균에 섞습니다. `tools/all-smi-npu/all-smi-npu.patch`는 로컬 화면에 다음을 추가합니다.
+
+- 보드별 NPU 행: 사용률, 메모리, 온도, 전력과 P-state, 상태, 시리얼 번호, 펌웨어, KMD, PCIe 링크, 버스, NUMA 노드, 장치 노드.
+- GPU와 NPU가 함께 있는 호스트에서는 GPU Metrics 옆에 NPU Metrics 패널을 두고, GPU Metrics는 GPU만 집계합니다.
+- 가속기가 2~4개이면 장치마다 상자 하나(예: GPU 2장과 CA22 2장을 2 x 2로 배치)를 두고, CPU 패널 아래 빈 공간을 System 상자(호스트 RAM, 가속기 전력)로 채웁니다.
+- 프로세스 목록 수정: 가속기 메모리를 쓰는 프로세스가 전체 갱신 사이에 목록에서 빠지지 않습니다.
+
+한 번만 빌드하면 됩니다. 스크립트는 all-smi v0.28.1을 받아 패치를 적용하고, 패치한 모듈의 단위 테스트를 실행한 뒤 `tools/all-smi-npu/all-smi`를 설치합니다. git, Rust 1.96 이상, `protoc`가 필요합니다.
+
+```bash
+tools/all-smi-npu/build.sh
+unified_vllm all-smi
+```
+
+`unified_vllm all-smi`는 `ALLSMI_BIN`에 지정한 실행 파일, `tools/all-smi-npu`에 빌드한 실행 파일, `PATH`의 `all-smi` 순서로 찾아 실행합니다. 빌드한 실행 파일은 저장소에 포함하지 않습니다. all-smi는 Apache-2.0 라이선스이며, 자세한 내용은 [NOTICE.md](NOTICE.md)에 있습니다.
+
 ## 제한 사항과 문제 해결
 
 - 서버나 `LLM` 인스턴스 하나는 호스트 하나와 공개 모델 하나만 다룹니다. 엔진마다 `tensor_parallel_size=1`을 쓰며, 여러 호스트에 걸친 분산 서빙이나 벤더 간 모델 분할은 구현되어 있지 않습니다.
@@ -267,9 +288,11 @@ MAP/
 ├── requirements.txt
 ├── configs/
 │   └── meta_demo.yaml
+├── tools/
+│   └── all-smi-npu/          # all-smi NPU 패치, build.sh, LICENSE.all-smi
 └── unified_vLLM/
     ├── __init__.py, __main__.py
-    ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py
+    ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
     ├── hetero-runtime/       # hetero_runtime으로 설치
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py

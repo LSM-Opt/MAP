@@ -34,6 +34,7 @@ The package version in the source is **0.1.0**. The implementation provides a su
 - [Online serving](#online-serving)
 - [Python API](#python-api)
 - [Prefill/decode disaggregation](#prefilldecode-disaggregation)
+- [Device monitoring (all-smi)](#device-monitoring-all-smi)
 - [Limitations and troubleshooting](#limitations-and-troubleshooting)
 - [Source layout](#source-layout)
 - [Contributing and license](#contributing-and-license)
@@ -248,6 +249,26 @@ Online P/D supports a single text prompt or chat messages whose `content` values
 
 To track a P/D request, send `x-unified-vllm-request-id` with a unique 32-character lowercase hexadecimal value, such as a newly generated UUID's `.hex` value. Poll `/requests/{request_id}/progress` using that same value. The recorded events are `prefill_done` and `kv_transfer_requested`; the latter reports entry into the transfer stage, not confirmed transfer completion. `done` means processing ended, including on error. Records are temporary and completed records expire after 60 seconds. Ordinary serving does not create these progress records.
 
+## Device monitoring (all-smi)
+
+`unified_vllm all-smi` opens the [all-smi](https://github.com/lablup/all-smi) live view of the host's GPUs and NPUs. Every argument after `all-smi` goes to all-smi unchanged, so `unified_vllm all-smi --help` shows all-smi's own options.
+
+Upstream all-smi 0.28.1 lists a Rebellions NPU by name only and averages NPUs into its GPU panel. `tools/all-smi-npu/all-smi-npu.patch` adds, for the local view:
+
+- Per-board NPU rows: utilization, memory, temperature and power, then P-state, status, serial number, firmware, KMD, PCIe link, bus, NUMA node and device node.
+- An NPU Metrics panel next to GPU Metrics when a host has both kinds of accelerator; GPU Metrics then covers the GPUs only.
+- One box per accelerator for two to four devices, such as two GPUs and two CA22 boards in a 2 x 2 grid, and a System box (host RAM, accelerator power) that fills the space under the CPU panel.
+- A process-list fix: processes holding accelerator memory are no longer dropped between full refreshes.
+
+Build it once; the script clones all-smi v0.28.1, applies the patch, runs the patched modules' unit tests and installs `tools/all-smi-npu/all-smi`. It needs git, Rust 1.96 or later and `protoc`:
+
+```bash
+tools/all-smi-npu/build.sh
+unified_vllm all-smi
+```
+
+`unified_vllm all-smi` runs, in order, the executable named by `ALLSMI_BIN`, the binary built in `tools/all-smi-npu`, or an `all-smi` on `PATH`. The built binary is not part of the repository. all-smi is licensed under Apache-2.0; see [NOTICE.md](NOTICE.md).
+
 ## Limitations and troubleshooting
 
 - One host and one public model per server or `LLM` instance. Each engine uses `tensor_parallel_size=1`; distributed multi-host serving and model sharding across vendors are not implemented.
@@ -267,9 +288,11 @@ MAP/
 ├── requirements.txt
 ├── configs/
 │   └── meta_demo.yaml
+├── tools/
+│   └── all-smi-npu/          # all-smi NPU patch, build.sh, LICENSE.all-smi
 └── unified_vLLM/
     ├── __init__.py, __main__.py
-    ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py
+    ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
     ├── hetero-runtime/       # Installed as hetero_runtime
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py
