@@ -1,0 +1,32 @@
+# Python build and cache files
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# Virtual environments
+.venv/
+.venv-*/
+venv/
+
+# Host-specific configuration (unified_vllm setup / recommend-config write these)
+configs/meta_local.yaml
+configs/opt_meta.yaml
+
+# Measurement runs, logs, compiled models and conversion artifacts
+runs/
+pc3-artifacts/
+artifacts/
+*.log
+*.rbln
+*.mxq
+
+# Partner deliveries placed next to the source for local use; they are distributed separately
+2nd_inu/
+2nd_pnu/
+
+# Built tool binaries
+tools/all-smi/
+tools/all-smi-npu/all-smi
