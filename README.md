@@ -4,7 +4,7 @@ Unified-vLLM is a prototype for running large language model inference across NV
 
 The package version in the source is **0.1.0**. The implementation provides a subset of vLLM-style functionality; it is not a complete replacement for vLLM or the OpenAI API.
 
-> **Release status:** Apache License 2.0 is the intended license in the supplied release drafts. The source archive does not contain a `LICENSE` file or finalized ownership metadata. The release owner must resolve the items in [NOTICE.md](NOTICE.md#release-metadata-to-finalize) before publishing an Apache-licensed release.
+> **License:** Apache License 2.0 ([LICENSE.md](LICENSE.md)). [NOTICE.md](NOTICE.md#release-metadata-to-finalize) lists attributions and the release items that are still open.
 
 ## Contents
 
@@ -76,14 +76,15 @@ Package presence and an accepted version do not establish that a particular mode
 - **Mobilint:** Configure an explicit mapping from the public model identifier to a converted model under `RUNTIMES.mobilint.models`. For example, the bundled configuration maps `Qwen/Qwen3-0.6B` to `mobilint/Qwen3-0.6B`. A mapping does not verify download access or model availability.
 - **Rebellions:** Configure an existing optimum-rbln artifact directory containing `rbln_config.json` under `RUNTIMES.rebellions.models`, or pass that directory as the model. Only artifacts compiled for one board per engine are accepted. Multiple independent one-board engines are supported. The runtime reads compiled batch, sequence-length, and KV block settings; requested batch and sequence limits cannot exceed the compiled limits when those limits are present.
 
-Model weights, tokenizers, converted models, and compiled artifacts are not included in the archive. Their licenses and access requirements are separate from this project's intended license.
+Model weights, tokenizers, converted models, and compiled artifacts are not included in this repository. Their licenses and access requirements are separate from this project's license.
 
 ## Installation
 
-Extract the source archive. From the directory containing the extracted `unified_vllm` folder, run the commands below. After `cd unified_vllm`, you should see `pyproject.toml`, `requirements.txt`, and `configs/`. The public repository URL has not been finalized in the supplied materials.
+Clone the repository and run the commands below from its root, where `pyproject.toml`, `requirements.txt`, and `configs/` are located.
 
 ```bash
-cd unified_vllm
+git clone https://github.com/LSM-Opt/MAP.git
+cd MAP
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -r requirements.txt
@@ -128,7 +129,7 @@ unified_vllm setup --python rebellions=/path/to/rebellions-venv --model Qwen/Qwe
 - Local `RUNTIMES` mappings merge over the base settings. Local `PROFILES` entries are appended, so they need distinct `IDX` values.
 - `RUNTIMES.<vendor>.python` selects the engine interpreter. If unset, the runtime falls back to the gateway's current interpreter; this normally fails when vendor packages are absent.
 - For `setup`, `--config` selects the base configuration and `--output` selects the destination. Pass a base file without `BASE` to `setup`.
-- Keep `configs/meta_local.yaml` private. The supplied archive has **no `.gitignore`**, so add an exclusion in your checkout before committing local settings.
+- Keep `configs/meta_local.yaml` private. The repository's `.gitignore` excludes it; check the staged diff before committing local settings.
 
 A minimal NVIDIA override looks like this; replace the example path before using it:
 
@@ -241,7 +242,8 @@ To track a P/D request, send `x-unified-vllm-request-id` with a unique 32-charac
 ## Source layout
 
 ```text
-unified_vllm/
+MAP/
+├── README.md, CONTRIBUTING.md, LICENSE.md, NOTICE.md
 ├── pyproject.toml
 ├── requirements.txt
 ├── configs/
@@ -258,8 +260,8 @@ unified_vllm/
         └── pyproject.toml, core.py, selectors.py, __init__.py, requirements.txt
 ```
 
-The archive does not include an automated test suite or CI configuration. See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and hardware validation guidance.
+The repository does not yet include an automated test suite or CI configuration. See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and hardware validation guidance.
 
 ## Contributing and license
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [NOTICE.md](NOTICE.md) for attribution references, release contact status, and unresolved release metadata. The intended project license is [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0); the release owner must supply the approved `LICENSE` file and confirm the licensing information before release. External engines, SDKs, dependencies, and models retain their own terms.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for contribution guidelines and [NOTICE.md](NOTICE.md) for attributions and the release items that are still open. The project is licensed under the [Apache License 2.0](LICENSE.md). External engines, SDKs, dependencies, and models retain their own terms.

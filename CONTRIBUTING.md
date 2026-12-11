@@ -2,25 +2,25 @@
 
 Thank you for contributing to Unified-vLLM. Bug reports, documentation improvements, reproducible tests, and implementation changes are welcome. This guide describes the source layout, development workflow, and evidence to include with a change.
 
-> **Before public release:** The intended license is Apache License 2.0, but the supplied archive has no `LICENSE` file. The release owner must finalize the license, ownership, and contact details listed in [NOTICE.md](NOTICE.md#release-metadata-to-finalize). This guide does not establish that those approvals have already been obtained.
+> **License:** Apache License 2.0 ([LICENSE.md](LICENSE.md)). Named maintainers and a release contact are not designated yet; see [NOTICE.md](NOTICE.md#release-metadata-to-finalize).
 
 ## Contribution workflow
 
-1. Open an issue in the published repository describing the bug or proposed change. For a bug, include the expected result, actual result, and a minimal reproduction. Discuss substantial API or architecture changes before implementing them.
+1. Open an issue in [the repository](https://github.com/LSM-Opt/MAP/issues) describing the bug or proposed change. For a bug, include the expected result, actual result, and a minimal reproduction. Discuss substantial API or architecture changes before implementing them.
 2. Fork the repository and create a working branch from its default branch.
 3. Keep the change focused. Update examples and documentation when behavior changes, and add a targeted regression test when practical.
 4. Perform the relevant checks below. Record what passed, what failed, and what could not be tested.
 5. Submit a pull request explaining the problem, resulting behavior, and validation evidence. Link the related issue and respond to maintainer feedback.
 
-The public repository URL, named maintainers, and release contact are not supplied yet. See [NOTICE.md](NOTICE.md#release-metadata-to-finalize) for their status.
+The repository is <https://github.com/LSM-Opt/MAP>. Named maintainers and a release contact are not designated yet; see [NOTICE.md](NOTICE.md#release-metadata-to-finalize) for their status.
 
 ## Licensing and third-party material
 
-Contribute only material you are authorized to submit, including any necessary employer authorization. The planned contribution terms follow [Section 5 of Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0): unless explicitly stated otherwise, contributions intentionally submitted for inclusion are submitted under that license, subject to any separate agreement. These terms depend on the project adopting the intended license.
+Contribute only material you are authorized to submit, including any necessary employer authorization. Contribution terms follow [Section 5 of the Apache License 2.0](LICENSE.md): unless explicitly stated otherwise, contributions intentionally submitted for inclusion are submitted under that license, subject to any separate agreement.
 
 Do not copy third-party source into the repository. When a dependency is needed, add it to the appropriate distribution's `pyproject.toml` and identify its origin, version range, license, and relevant redistribution notices in the pull request. Review any proposed exception with maintainers and preserve applicable upstream notices. Do not assume that execution in a separate process settles licensing or redistribution obligations.
 
-The supplied materials establish no CLA or DCO/sign-off requirement. Any additional contribution agreement must be confirmed and published by the release owner before it is required from contributors.
+No CLA or DCO/sign-off requirement is in place. Any additional contribution agreement must be published in this repository before it is required from contributors.
 
 ## Development environment
 
@@ -34,7 +34,7 @@ python -m pip install -r requirements.txt
 
 This installs the gateway, runtime, and scheduler as three editable distributions. Keep the gateway environment separate from vendor engine environments. Configure installed engine interpreters under `RUNTIMES.<vendor>.python` in `configs/meta_local.yaml` or another explicitly selected configuration. Unified-vLLM does not install drivers, SDKs, vendor vLLM packages, or model artifacts.
 
-Do not commit `configs/meta_local.yaml`, virtual environments, model artifacts, credentials, private host paths, or raw measurement data. The source archive does not include `.gitignore`; add the appropriate exclusions in your checkout and check the staged diff before committing. See [README.md](README.md) for configuration and runtime prerequisites.
+Do not commit `configs/meta_local.yaml`, virtual environments, model artifacts, credentials, private host paths, or raw measurement data. The repository's `.gitignore` excludes the usual cases; still check the staged diff before committing. See [README.md](README.md) for configuration and runtime prerequisites.
 
 ## Package boundaries and coding guidelines
 
@@ -52,7 +52,7 @@ Do not commit `configs/meta_local.yaml`, virtual environments, model artifacts, 
 - Keep changes to routing, readiness, backend versions, and P/D restrictions explicit. Round-robin serving and the simulator's other policies are distinct code paths.
 - Sanitize examples and diagnostics shared publicly. Do not include authentication tokens, private prompts, usernames, private email addresses, hostnames, or machine-specific paths.
 
-No formatter, linter, test runner, or CI workflow is configured in the supplied archive. Do not describe a new check as an existing project requirement until it has been added to the repository.
+No formatter, linter, test runner, or CI workflow is configured yet. Do not describe a new check as an existing project requirement until it has been added to the repository.
 
 ## Validation
 
@@ -86,7 +86,7 @@ assert not any(name in sys.modules for name in ("vllm", "torch"))
 PY
 ```
 
-There is no bundled automated test suite. For runtime changes, add focused tests for the changed behavior and document how to run them. Useful targets include discovery parsing, duplicate YAML keys, device mapping, missing runtimes, P/D request validation, readiness, and cleanup after failure.
+There is no automated test suite yet. For runtime changes, add focused tests for the changed behavior and document how to run them. Useful targets include discovery parsing, duplicate YAML keys, device mapping, missing runtimes, P/D request validation, readiness, and cleanup after failure.
 
 ### Checks requiring accelerators
 
@@ -130,4 +130,4 @@ Add parser and configuration cases, and record integration results on the target
 
 ## Contact
 
-Use the published repository's issues for ordinary questions and bug reports once the repository is available. A release contact and any private security-reporting route remain to be designated in [NOTICE.md](NOTICE.md#release-metadata-to-finalize). Do not post credentials or private data in a public issue.
+Use [the repository's issues](https://github.com/LSM-Opt/MAP/issues) for ordinary questions and bug reports. A release contact and any private security-reporting route remain to be designated in [NOTICE.md](NOTICE.md#release-metadata-to-finalize). Do not post credentials or private data in a public issue.
