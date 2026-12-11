@@ -45,6 +45,13 @@ PROFILES:
     NPU0: CA22
     NPU1: CA22
 
+  - IDX: 9
+    PD_DISAGGREGATION: false
+    GPU0: RTX5090
+    GPU1: NVIDIAGEFORCERTX3090
+    NPU0: CA22
+    NPU1: CA22
+
 RUNTIMES:
   nvidia:
     python: null

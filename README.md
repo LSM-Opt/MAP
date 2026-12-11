@@ -171,7 +171,7 @@ unified_vllm serve --model Qwen/Qwen3-0.6B --host 127.0.0.1 --port 8000
 unified_vllm serve --model Qwen/Qwen3-0.6B --idx 4
 ```
 
-The bundled profiles are: `0` A100; `1` H100; `2` RTX 5090; `3` MLA100; `4` H100 + A100; `5` H100 prefill + A100 decode; `6` RTX 5090 + MLA100; `7` one CA22; and `8` two CA22 boards. Use a profile only when the required devices and runtime environments are available. Logical names such as `GPU0` and `NPU0` are profile slots, not necessarily physical device indices.
+The bundled profiles are: `0` A100; `1` H100; `2` RTX 5090; `3` MLA100; `4` H100 + A100; `5` H100 prefill + A100 decode; `6` RTX 5090 + MLA100; `7` one CA22; `8` two CA22 boards; and `9` RTX 5090 + RTX 3090 + two CA22 boards. Use a profile only when the required devices and runtime environments are available. Logical names such as `GPU0` and `NPU0` are profile slots, not necessarily physical device indices.
 
 Optional serving flags include `--config PATH`, `--startup-timeout SECONDS` (default `300`, per engine), and `--request-timeout SECONDS` (default `600`, HTTP client timeout configuration). The latter is not a single wall-clock deadline for an entire streaming or multi-stage P/D request.
 
