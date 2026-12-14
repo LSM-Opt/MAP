@@ -98,8 +98,8 @@ def validate_runtimes(runtimes):
     if not isinstance(runtimes, dict) or set(runtimes) - set(VENDORS):
         raise invalid(f"RUNTIMES에는 {'/'.join(VENDORS)} 설정만 쓸 수 있습니다.")
     for vendor, runtime in runtimes.items():
-        if not isinstance(runtime, dict) or set(runtime) - {"python", "models", "engine_args", "device_names"}:
-            raise invalid(f"RUNTIMES.{vendor}: python, models, engine_args, device_names를 확인하세요.")
+        if not isinstance(runtime, dict) or set(runtime) - {"python", "models", "artifacts", "engine_args", "device_names"}:
+            raise invalid(f"RUNTIMES.{vendor}: python, models, artifacts, engine_args, device_names를 확인하세요.")
         names = runtime.get("device_names", {})
         if not isinstance(names, dict) or any(
             not isinstance(k, str) or not k.strip() or not isinstance(v, str) or not v.strip()
@@ -112,6 +112,17 @@ def validate_runtimes(runtimes):
         models = runtime.get("models", {})
         if not isinstance(models, dict) or any(not isinstance(k, str) or not isinstance(v, str) or not v.strip() for k, v in models.items()):
             raise invalid(f"RUNTIMES.{vendor}.models는 모델명: 변환모델경로 매핑이어야 합니다.")
+        artifacts = runtime.get("artifacts", {})
+        if not isinstance(artifacts, dict):
+            raise invalid(f"RUNTIMES.{vendor}.artifacts는 모델명: {{registry, id}} 매핑이어야 합니다.")
+        for model, reference in artifacts.items():
+            if (not isinstance(model, str) or not model.strip() or not isinstance(reference, dict)
+                    or set(reference) != {"registry", "id"}
+                    or not isinstance(reference["registry"], str) or not reference["registry"].strip()
+                    or not isinstance(reference["id"], str) or not re.fullmatch(r"[0-9a-f]{64}", reference["id"])):
+                raise invalid(f"RUNTIMES.{vendor}.artifacts: registry 경로와 SHA-256 id가 필요합니다.")
+        if models.keys() & artifacts.keys():
+            raise invalid(f"RUNTIMES.{vendor}: 같은 모델을 models와 artifacts에 동시에 지정할 수 없습니다.")
         if not isinstance(runtime.get("engine_args", {}), dict):
             raise invalid(f"RUNTIMES.{vendor}.engine_args는 매핑이어야 합니다.")
 
@@ -134,6 +145,8 @@ def merge_config(base, local):
         for key, value in runtime.items():
             target[key] = {**target.get(key, {}), **value} if isinstance(value, dict) else value
     merged = {"RUNTIMES": runtimes}
+    # Each file can be valid while the merged result maps one model twice (models and artifacts).
+    validate_runtimes(runtimes)
     if "PROFILES" in base or "PROFILES" in local:
         merged["PROFILES"] = [*base.get("PROFILES", []), *local.get("PROFILES", [])]
     return merged

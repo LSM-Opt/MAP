@@ -1,0 +1,13 @@
+# Copy into your own local config and replace the Python, registry and ID values.
+# Relative registry paths are relative to the command's current working directory.
+BASE: meta_demo.yaml
+RUNTIMES:
+  rebellions:
+    python: /absolute/path/to/rbln-env/bin/python
+    artifacts:
+      Qwen/Qwen3-0.6B:
+        registry: /absolute/path/to/artifacts
+        id: REPLACE_WITH_64_CHARACTER_ARTIFACT_ID
+    engine_args:
+      max_model_len: 4096
+      max_num_seqs: 1

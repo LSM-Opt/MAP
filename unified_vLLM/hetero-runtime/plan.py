@@ -2,7 +2,7 @@
 execution.
 """
 
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import json
 import logging
 import os
@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 from .config import AUTO, DeviceRequest, Profile, default_config, load_profile, load_runtimes
+from .conversion.binding import check_artifact_device, check_artifact_runtime, resolve_artifacts
 from .devices import VENDORS, Device, Inventory, discover_devices, map_devices
 from .errors import (ConfigurationError, DeviceNotFoundError, RuntimeMissingError,
                      UnsupportedConfigurationError)
@@ -43,6 +44,7 @@ class EngineSpec:
     engine_args: dict
     env: dict
     role: str = "full"
+    artifact_id: str | None = None
 
 
 @dataclass
@@ -61,7 +63,7 @@ def inspect_runtime(python, vendor, pd):
     if vendor == "mobilint":
         packages += ["vllm-mblt"]
     if vendor == "rebellions":
-        packages += ["vllm-rbln", "optimum-rbln", "rebel-compiler"]
+        packages += ["vllm-rbln", "optimum-rbln", "rebel-compiler", "torch", "transformers"]
     if pd:
         packages += ["nixl"]
     script = "import importlib.metadata as m,json; print(json.dumps({p:m.version(p) for p in " + repr(packages) + "}))"
@@ -217,6 +219,8 @@ def auto_profile(model, runtimes, inventory):
     for device in sorted(inventory.devices,
                          key=lambda item: (item.kind, VENDORS.index(item.vendor), int(item.index))):
         runtime = runtimes.get(device.vendor, {})
+        if device.usable:
+            check_artifact_device(runtime, device)
         problem = missing_model(device.vendor, runtime, model)
         reason = None
         if not device.usable:
@@ -255,6 +259,10 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
     automatic = type(idx) is str and idx == AUTO
     profile = None if automatic else load_profile(config, idx)
     runtimes = load_runtimes(config) if automatic else profile.runtimes
+    # Resolve pinned artifacts before automatic selection can skip an NPU: a bad pin is an error.
+    runtimes = resolve_artifacts(runtimes, model)
+    if profile is not None:
+        profile = replace(profile, runtimes=runtimes)
     inventory = discover_devices()
     logger.info("discovery=%s", json.dumps(inventory.to_dict(), ensure_ascii=False))
     if automatic:
@@ -268,6 +276,7 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
     for logical, device in mapping.items():
         logger.info("mapping %s -> %s %s index=%s", logical, device.name, device.identifier, device.index)
         runtime = profile.runtimes.get(device.vendor, {})
+        check_artifact_device(runtime, device)
         python = runtime.get("python") or sys.executable
         actual_model = runtime.get("models", {}).get(model, model)
         problem = missing_model(device.vendor, runtime, model)
@@ -279,6 +288,7 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
         if key not in checked:
             checked[key] = inspect_runtime(*key)
         args = {**runtime.get("engine_args", {}), **(engine_options or {})}
+        check_artifact_runtime(runtime, checked[key], args)
         reserved = {"model", "served_model_name", "kv_transfer_config", "tensor_parallel_size",
                     "pipeline_parallel_size", "data_parallel_size", "distributed_executor_backend"}
         if reserved & args.keys():
@@ -309,7 +319,8 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
             args["model_loader_extra_config"] = {**extra, "dev_no": int(device.index)}
             env["CUDA_VISIBLE_DEVICES"] = ""
             env["VLLM_PLUGINS"] = "mblt,mblt_models"
-        engines.append(EngineSpec(logical, device, python, actual_model, args, env))
+        engines.append(EngineSpec(logical, device, python, actual_model, args, env,
+                                  artifact_id=runtime.get("_artifact", {}).get("artifact_id")))
 
     if profile.pd_disaggregation:
         if len({spec.model for spec in engines}) != 1 or len({spec.python for spec in engines}) != 1:
