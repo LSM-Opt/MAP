@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "subgraph",
+  "backend": "rbln-silu",
+  "model": "builtin:silu-and-mul",
+  "revision": "1",
+  "target": "CA22",
+  "dtype": "float32",
+  "shapes": {"input": [1, 16, 256]},
+  "passes": ["decompose-silu-mul"],
+  "options": {"validation_samples": 5, "validate_device": false}
+}

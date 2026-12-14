@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "subgraph",
+  "backend": "torch-silu",
+  "model": "builtin:silu-and-mul",
+  "revision": "1",
+  "target": "cpu",
+  "dtype": "float32",
+  "shapes": {"input": [1, 16, 256]},
+  "passes": ["decompose-silu-mul"],
+  "options": {"validation_samples": 5, "seed": 2026, "warmup": 3, "iterations": 20}
+}
