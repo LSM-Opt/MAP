@@ -136,19 +136,23 @@ def validate_spec(value):
             value = spec["options"].get(key, 1e-4)
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                 raise ConversionError(f"{key}는 0 이상의 유한한 수여야 합니다.")
-    elif backend == "rbln-hf-mlp":
-        if (spec["kind"], spec["target"], spec["dtype"]) != ("subgraph", "CA22", "float32"):
-            raise ConversionError(f"{backend} requires subgraph / CA22 / float32")
+    elif backend in {"rbln-hf-mlp", "mobilint-hf-mlp"}:
+        ca22 = backend == "rbln-hf-mlp"
+        target = "CA22" if ca22 else "MLA100"
+        if (spec["kind"], spec["target"], spec["dtype"]) != ("subgraph", target, "float32"):
+            raise ConversionError(f"{backend} requires subgraph / {target} / float32")
         options = spec["options"]
-        expected = {"source_artifact", "module", "device"}
+        expected = {"source_artifact", "module", "device" if ca22 else "calibration"}
         if set(options) != expected:
             raise ConversionError(f"{backend} needs options {sorted(expected)}")
         if not isinstance(options["source_artifact"], str) or not re.fullmatch(r"[0-9a-f]{64}", options["source_artifact"]):
             raise ConversionError("source_artifact must identify a CPU model-graph build")
         if not isinstance(options["module"], str) or not options["module"]:
             raise ConversionError("module must name the source MLP")
-        if type(options["device"]) is not int or options["device"] < 0:
+        if ca22 and (type(options["device"]) is not int or options["device"] < 0):
             raise ConversionError("device must be a nonnegative integer")
+        if not ca22 and options["calibration"] != "random-compilability":
+            raise ConversionError("this Mobilint MLP experiment uses random-compilability calibration")
         dims = shape.get("input")
         if set(shape) != {"input"} or not isinstance(dims, list) or len(dims) != 3:
             raise ConversionError("shapes.input must be [1, tokens, hidden_size]")

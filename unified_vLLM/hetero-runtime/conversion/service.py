@@ -63,7 +63,7 @@ def compile_model(spec, *, registry, python=None, timeout=7200):
     # The model payload alone enters the registry; logs and requests stay in the job directory.
     with tempfile.TemporaryDirectory(prefix="build-", dir=job) as temporary:
         request = {"spec": spec, "output_dir": str(Path(temporary).resolve())}
-        if spec["backend"] == "rbln-hf-mlp":
+        if spec["backend"] in {"rbln-hf-mlp", "mobilint-hf-mlp"}:
             request["registry"] = str(store.root)
         try:
             result = run_worker("compile", request, python=python, directory=job, timeout=timeout)

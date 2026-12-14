@@ -27,14 +27,17 @@ def dispatch(operation: str, request: dict) -> dict:
     _load_runtime_package()
     spec = request["spec"]
     backend = spec.get("backend")
-    if backend == "rbln-hf-mlp":
+    if backend in {"rbln-hf-mlp", "mobilint-hf-mlp"}:
         if operation != "compile":
             raise ValueError(f"{backend} supports only the compile operation")
         output_dir = Path(request["output_dir"])
         if not output_dir.is_absolute() or not Path(request["registry"]).is_absolute():
             raise ValueError("output_dir and registry must be absolute")
-        module = importlib.import_module("hetero_runtime.conversion.ca22_mlp")
-        return module.compile_pair(spec, output_dir, request["registry"])
+        if backend == "rbln-hf-mlp":
+            module = importlib.import_module("hetero_runtime.conversion.ca22_mlp")
+            return module.compile_pair(spec, output_dir, request["registry"])
+        module = importlib.import_module("hetero_runtime.conversion.mobilint_mlp")
+        return module.compile_probe(spec, output_dir, request["registry"])
     if backend in ("torch-silu", "rbln-silu"):
         if operation != "compile":
             raise ValueError("Graph validation runs during compile; separate graph validation is unsupported")

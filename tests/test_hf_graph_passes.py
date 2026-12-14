@@ -155,6 +155,35 @@ class PassTests(unittest.TestCase):
                     self.assertEqual(zeros["relative_l2_error"], transformed_offset - 1.0)
                     self.assertEqual(zeros["violating_elements"], 0 if rewrite_status == "passed" else zeros["elements"])
 
+    def test_mobilint_mlp_compiles_archived_torchscript_without_marking_device_validated(self):
+        from hetero_runtime.conversion.mobilint_mlp import make_spec, compile_probe
+        from hetero_runtime.conversion.registry import Registry
+        import types
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = validate_spec(SPEC)
+            result = self.hf_graph.run_hf_graph(source, root / "cpu")
+            registry = Registry(root / "registry")
+            manifest = registry.publish(root / "cpu", source, result)
+            spec = make_spec(registry.root, manifest["artifact_id"])
+            def compile_mock(**kwargs):
+                self.assertEqual(Path(kwargs["model"]).name, "transformed.pt")
+                self.assertEqual((kwargs["target_device"], kwargs["backend"]), ("aries-rb", "torchscript"))
+                self.assertTrue(kwargs["use_random_calib"])
+                self.assertFalse(kwargs["cpu_offload"])
+                example, = kwargs["feed_dict"].values()
+                self.assertEqual(list(example.shape), [1, 8, 64])
+                Path(kwargs["save_path"]).write_bytes(b"mock-mxq")
+            qb = types.SimpleNamespace(__version__="1.3.0", mxq_compile=compile_mock)
+            with patch.dict("sys.modules", qbcompiler=qb):
+                with self.assertRaisesRegex(ValueError, "1.4.x"):
+                    compile_probe(spec, root / "mxq", registry.root)
+                qb.__version__ = "1.4.0"
+                result = compile_probe(spec, root / "mxq", registry.root)
+            self.assertEqual(result["entrypoint"], "transformed.mxq")
+            self.assertEqual(result["validation"], {"status": "unverified", "scope": "none"})
+
 
 if __name__ == "__main__":
     unittest.main()
