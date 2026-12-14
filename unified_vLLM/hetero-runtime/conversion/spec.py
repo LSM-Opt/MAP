@@ -2,6 +2,7 @@
 
 import copy
 import json
+import math
 from pathlib import Path
 
 from ..errors import UnifiedVLLMError
@@ -101,3 +102,8 @@ def validate_spec(value):
     except (ValueError, TypeError) as exc:
         raise ConversionError("빌드 사양에는 유한한 JSON 값만 사용할 수 있습니다.") from exc
     return spec
+
+
+def validate_timeout(timeout):
+    if type(timeout) not in (int, float) or not math.isfinite(timeout) or timeout <= 0:
+        raise ConversionError("timeout은 유한한 양수여야 합니다.")

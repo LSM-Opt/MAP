@@ -1,0 +1,75 @@
+"""Compilation runs only when requested, in an isolated vendor Python process."""
+
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import uuid
+
+from .registry import Registry, write_json
+from .spec import ConversionError, read_json, validate_spec, validate_timeout
+
+
+def run_worker(operation, request, *, python, directory, timeout):
+    validate_timeout(timeout)
+    directory = Path(directory)
+    directory.mkdir(parents=True, exist_ok=True)
+    request_file, response_file = directory / "request.json", directory / "response.json"
+    write_json(request_file, request)
+    command = [str(python or sys.executable), "-s", str(Path(__file__).with_name("worker.py")),
+               operation, str(request_file), str(response_file)]
+    # Do not leak the control environment's PYTHONPATH into a vendor environment.
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env["PYTHONNOUSERSITE"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    logfile = directory / "worker.log"
+    process = None
+    try:
+        with logfile.open("w", encoding="utf-8") as log:
+            process = subprocess.Popen(command, stdout=log, stderr=subprocess.STDOUT, env=env,
+                                       start_new_session=(os.name != "nt"))
+            try:
+                code = process.wait(timeout=timeout)
+            except (subprocess.TimeoutExpired, KeyboardInterrupt):
+                if os.name == "nt":
+                    process.kill()
+                else:
+                    os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+                raise
+        response = read_json(response_file) if response_file.exists() else {}
+        if not isinstance(response, dict):
+            raise ConversionError(f"worker 응답은 JSON 객체여야 합니다. 로그: {logfile}")
+        if code != 0 or response.get("ok") is not True:
+            raise ConversionError(f"변환 작업 실패: {response.get('error', f'exit={code}')}. 로그: {logfile}")
+        result = response.get("result")
+        if not isinstance(result, dict):
+            raise ConversionError(f"잘못된 worker 응답입니다. 로그: {logfile}")
+        return result
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ConversionError(f"변환 Python 실행 실패: {exc}. 로그: {logfile}") from exc
+
+
+def compile_model(spec, *, registry, python=None, timeout=7200):
+    spec = validate_spec(spec)
+    validate_timeout(timeout)
+    store = Registry(registry)
+    job = store.root / "jobs" / uuid.uuid4().hex
+    job.mkdir(parents=True)
+    # The model payload alone enters the registry; logs and requests stay in the job directory.
+    with tempfile.TemporaryDirectory(prefix="build-", dir=job) as temporary:
+        request = {"spec": spec, "output_dir": str(Path(temporary).resolve())}
+        try:
+            result = run_worker("compile", request, python=python, directory=job, timeout=timeout)
+        except ConversionError:
+            # The payload is discarded; keep the numerical report that the error message refers to.
+            report = Path(temporary) / "validation.json"
+            if report.is_file():
+                shutil.copy(report, job / report.name)
+            raise
+        manifest = store.publish(Path(temporary), spec, result)
+    return {**manifest, "job_dir": str(job)}
