@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "llm",
+  "backend": "rbln-optimum",
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "main",
+  "target": "CA22",
+  "dtype": "float32",
+  "shapes": {"batch_size": 1, "max_seq_len": 4096},
+  "passes": [],
+  "options": {"tensor_parallel_size": 1, "attn_impl": "eager"}
+}

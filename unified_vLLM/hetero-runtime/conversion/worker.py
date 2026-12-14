@@ -53,7 +53,15 @@ def dispatch(operation: str, request: dict) -> dict:
         if not output_dir.is_absolute():
             raise ValueError("output_dir must be absolute")
         return importlib.import_module("hetero_runtime.conversion.hf_graph").run_hf_graph(spec, output_dir)
-    raise ValueError(f"Unsupported conversion backend: {backend!r}")
+    if backend != "rbln-optimum":
+        raise ValueError(f"Unsupported conversion backend: {backend!r}")
+    vendor = importlib.import_module("hetero_runtime.conversion.vendor")
+    if operation == "compile":
+        output_dir = Path(request["output_dir"])
+        if not output_dir.is_absolute():
+            raise ValueError("output_dir must be absolute")
+        return vendor.compile_model(spec, output_dir)
+    raise ValueError(f"Unsupported worker operation: {operation!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
