@@ -13,6 +13,9 @@ import uvicorn
 from hetero_scheduler import RoundRobinSelector
 
 from hetero_runtime.config import AUTO, DEFAULT_CONFIG, LOCAL_CONFIG
+from hetero_runtime.conversion import compile_model, validate_artifact
+from hetero_runtime.conversion.registry import Registry
+from hetero_runtime.conversion.spec import read_json
 from hetero_runtime.devices import VENDORS, discover_devices
 from hetero_runtime.errors import UnifiedVLLMError
 from hetero_runtime.local_setup import run_setup
@@ -99,6 +102,20 @@ def main(argv=None):
                        help="이 벤더의 엔진을 띄울 Python 또는 환경 디렉터리(벤더마다 한 번). "
                             "주지 않으면 적혀 있는 값, setup을 실행한 환경, 하나뿐인 후보 순으로 쓰고 여럿이면 묻습니다.")
     setup.add_argument("--dry-run", action="store_true", help="찾은 내용만 출력하고 저장하지 않습니다.")
+    compile_command = commands.add_parser("compile", help="사양 JSON을 별도 Python에서 변환·컴파일하고 산출물 등록")
+    compile_command.add_argument("--spec", required=True, help="버전·대상·형상을 지정한 빌드 JSON")
+    compile_command.add_argument("--registry", required=True, help="산출물 저장소 디렉터리")
+    compile_command.add_argument("--python", help="PyTorch 또는 벤더 SDK가 설치된 Python 실행 파일")
+    compile_command.add_argument("--timeout", type=float, default=7200)
+    validate = commands.add_parser("validate-artifact", help="CA22 전체 모델을 장치에서 실행해 CPU 기준 모델과 비교")
+    validate.add_argument("--id", required=True, help="compile 결과의 artifact_id")
+    validate.add_argument("--registry", required=True)
+    validate.add_argument("--python", help="컴파일과 같은 SDK 및 장치를 사용할 Python")
+    validate.add_argument("--validation", help="prompts, max_new_tokens, atol, rtol, device, criterion(exact|hardware-delta)과 그 한도를 지정한 JSON")
+    validate.add_argument("--timeout", type=float, default=7200)
+    artifacts = commands.add_parser("artifacts", help="산출물 목록 또는 지정 ID의 manifest 출력 (무결성 검사 포함)")
+    artifacts.add_argument("--registry", required=True)
+    artifacts.add_argument("--id")
     serve = commands.add_parser("serve", help="OpenAI 호환 서버 실행")
     serve.add_argument("--model", required=True)
     serve.add_argument("--config", help=f"기본: {LOCAL_CONFIG}이 있으면 그 파일, 없으면 {DEFAULT_CONFIG}")
@@ -117,6 +134,21 @@ def main(argv=None):
     try:
         if args.command == "devices":
             print(json.dumps(discover_devices().to_dict(), ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "compile":
+            result = compile_model(args.spec, registry=args.registry, python=args.python, timeout=args.timeout)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0
+        if args.command == "validate-artifact":
+            result = validate_artifact(args.id, registry=args.registry, python=args.python,
+                                       validation=read_json(args.validation) if args.validation else None,
+                                       timeout=args.timeout)
+            print(json.dumps(result, ensure_ascii=False, indent=2))
+            return 0 if result["validation"]["status"] == "passed" else 1
+        if args.command == "artifacts":
+            store = Registry(args.registry)
+            result = store.load(args.id) if args.id else store.list()
+            print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
         if args.command == "setup":
             if len(dict(args.python)) != len(args.python):
