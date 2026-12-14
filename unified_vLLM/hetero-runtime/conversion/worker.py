@@ -61,13 +61,18 @@ def dispatch(operation: str, request: dict) -> dict:
         if not output_dir.is_absolute():
             raise ValueError("output_dir must be absolute")
         return vendor.compile_model(spec, output_dir)
+    if operation == "validate":
+        artifact_dir = Path(request["artifact_dir"])
+        if not artifact_dir.is_absolute():
+            raise ValueError("artifact_dir must be absolute")
+        return vendor.validate_model(spec, artifact_dir, request.get("validation", {}))
     raise ValueError(f"Unsupported worker operation: {operation!r}")
 
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 3:
-        print("Usage: worker.py compile REQUEST.json RESPONSE.json", file=sys.stderr)
+        print("Usage: worker.py {compile|validate} REQUEST.json RESPONSE.json", file=sys.stderr)
         return 2
     operation, request_path, response_path = args
     try:

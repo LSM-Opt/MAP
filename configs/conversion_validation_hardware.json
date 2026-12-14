@@ -1,0 +1,10 @@
+{
+  "prompts": ["The capital of South Korea is", "Compute 2 + 2:", "Hello, my name is",
+              "Write a Python function that adds two integers.", "서울의 수도권 지하철은",
+              "List three primary colors:", "Translate to French: Good morning.", "The boiling point of water is"],
+  "max_new_tokens": 16,
+  "criterion": "hardware-delta",
+  "max_abs_error": 1.0,
+  "min_top1_agreement": 0.9,
+  "device": 0
+}

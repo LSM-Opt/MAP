@@ -9,4 +9,10 @@ def compile_model(spec, *, registry, python=None, timeout=7200):
     return run(spec, registry=registry, python=python, timeout=timeout)
 
 
-__all__ = ["compile_model"]
+def validate_artifact(artifact_id, *, registry, python=None, validation=None, timeout=7200):
+    """Run the build on a board and compare it with the CPU model; no approval flag can mark it valid."""
+    from .service import validate_artifact as run
+    return run(artifact_id, registry=registry, python=python, validation=validation, timeout=timeout)
+
+
+__all__ = ["compile_model", "validate_artifact"]

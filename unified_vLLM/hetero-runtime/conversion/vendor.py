@@ -1,4 +1,4 @@
-"""Optimum whole-model AOT export.
+"""Optimum whole-model AOT export and explicit, measured device validation.
 
 This module imports no accelerator SDK until called inside the isolated worker.
 API references: docs.rbln.ai/v0.10.1/software/optimum/model_api/main_class/auto_class.html
@@ -7,12 +7,17 @@ and docs.rbln.ai/v0.10.2/software/optimum/model_api/transformers/common/common.h
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 from importlib import metadata
 import json
+import math
+import os
 from pathlib import Path
 import re
+import subprocess
 from typing import Any
+from uuid import UUID
 
 
 _DISTRIBUTIONS = ("rebel-compiler", "optimum-rbln", "torch", "transformers", "vllm", "vllm-rbln")
@@ -165,4 +170,280 @@ def compile_model(spec: dict, output_dir: Path) -> dict:
         "details": {"sdk_target": "RBLN-CA22", "compiled_programs": programs,
                     "resolved_revision": resolved_revision, "runtime_created": False,
                     "custom_passes_applied": [], "conversion": "whole-model-optimum-aot"},
+    }
+
+
+CRITERIA = ("exact", "hardware-delta")
+_REQUEST_KEYS = {"prompts", "max_new_tokens", "atol", "rtol", "device", "criterion", "max_abs_error",
+                 "min_top1_agreement"}
+
+
+def _validation_request(request: dict) -> dict:
+    if not isinstance(request, dict) or set(request) - _REQUEST_KEYS:
+        raise ValueError(f"Validation supports {sorted(_REQUEST_KEYS)} only")
+    prompts = request.get("prompts", ["Hello", "The capital of France is"])
+    if not isinstance(prompts, list) or not prompts or any(not isinstance(p, str) or not p.strip() for p in prompts):
+        raise ValueError("prompts must be a nonempty list of nonempty strings")
+    device = request.get("device", 0)
+    if type(device) is not int or device < 0:
+        raise ValueError("device must be a nonnegative integer")
+    result = {"prompts": prompts, "device": device,
+              "max_new_tokens": _positive_int(request.get("max_new_tokens", 8), "max_new_tokens")}
+    for name in ("atol", "rtol"):
+        value = request.get(name, 1e-3)
+        if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"{name} must be finite and nonnegative")
+        result[name] = float(value)
+    criterion = request.get("criterion", "exact")
+    if criterion not in CRITERIA:
+        raise ValueError(f"criterion must be one of {CRITERIA}")
+    result["criterion"] = criterion
+    limits = {"max_abs_error": (0.0, math.inf), "min_top1_agreement": (0.0, 1.0)}
+    if criterion == "hardware-delta":
+        # How much a board may differ from the CPU is a decision of the user. It has no default.
+        for name, (low, high) in limits.items():
+            value = request.get(name)
+            if isinstance(value, bool) or not isinstance(value, (float, int)) or not math.isfinite(value) or not low <= value <= high:
+                raise ValueError(f"criterion 'hardware-delta' needs an explicit {name}")
+            result[name] = float(value)
+    elif set(request) & set(limits):
+        raise ValueError("max_abs_error and min_top1_agreement belong to criterion 'hardware-delta'")
+    return result
+
+
+def _device_target(device: int) -> str:
+    rebel = importlib.import_module("rebel")
+    if not callable(getattr(rebel, "npu_is_available", None)) or not callable(getattr(rebel, "get_npu_name", None)):
+        raise RuntimeError("Installed rebel SDK lacks the documented device discovery APIs")
+    if not rebel.npu_is_available(device):
+        raise RuntimeError(f"RBLN device {device} is unavailable for validation")
+    target = rebel.get_npu_name(device)
+    if target != "RBLN-CA22":
+        raise RuntimeError(f"Validation requires RBLN-CA22; device {device} reports {target!r}")
+    return target
+
+
+def _validation_board(device_index: int, target: str) -> dict | None:
+    """Identify the unmasked SDK index in the driver's physical-device inventory."""
+    from hetero_runtime.devices import canonical_name, rebellions_json
+
+    if any(name in os.environ for name in ("RBLN_DEVICES", "RBLN_VISIBLE_DEVICES")):
+        return None
+    try:
+        rows = json.loads(rebellions_json())["devices"]
+        matches = [row for row in rows if row.get("npu") == device_index]
+        if len(matches) != 1 or canonical_name(matches[0]["name"]) != canonical_name(target):
+            return None
+        identifier = str(UUID(matches[0]["uuid"]))
+        duplicate_count = sum(str(row.get("uuid", "")).lower() == identifier for row in rows)
+        if duplicate_count != 1 or UUID(identifier).int == 0:
+            return None
+    except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError, AttributeError):
+        return None
+    return {"source": "driver-uuid", "vendor": "rebellions", "identifier": identifier,
+            "device_index": device_index, "target": target}
+
+
+def validate_model(spec: dict, artifact_dir: Path, request: dict) -> dict:
+    """Execute on NPU and CPU, comparing greedy output and first-step scores.
+
+    The report is a bounded generation smoke test, not a full model accuracy,
+    throughput, concurrent-serving, or universal shape certification.
+    """
+    _check_spec(spec)
+    settings = _validation_request(request)
+    versions, torch, transformers, optimum = _capabilities()
+    model_dir = Path(artifact_dir) / "model"
+    _compiled_files(model_dir)
+    provenance = json.loads((model_dir / _SOURCE_FILE).read_text(encoding="utf-8"))
+    if provenance.get("schema_version") != 1 or provenance.get("spec") != spec:
+        raise ValueError("Compiled model provenance does not match the requested specification")
+    for name in _REQUIRED:
+        if provenance.get("versions", {}).get(name) != versions[name]:
+            raise RuntimeError(f"Validation environment differs from compilation for {name}")
+    revision = provenance.get("resolved_revision")
+    if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
+        raise ValueError("Compiled model lacks a resolved immutable source revision")
+    target = _device_target(settings["device"])
+    tokenizer = transformers.AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True, trust_remote_code=False)
+    tokenizer.padding_side = "left"
+    if tokenizer.pad_token_id is None:
+        if tokenizer.eos_token_id is None:
+            raise RuntimeError("Tokenizer needs a pad token or eos token for generation validation")
+        tokenizer.pad_token = tokenizer.eos_token
+    baseline = transformers.AutoModelForCausalLM.from_pretrained(
+        spec["model"], revision=revision, trust_remote_code=False, **_dtype_kw(versions, torch))
+    baseline.to("cpu")
+    baseline.eval()
+    candidate = optimum.RBLNAutoModelForCausalLM.from_pretrained(
+        str(model_dir), export=False, rbln_create_runtimes=True,
+        rbln_device=settings["device"], local_files_only=True, trust_remote_code=False)
+    if settings["criterion"] == "hardware-delta":
+        return _hardware_delta(spec, settings, versions, torch, transformers, tokenizer, baseline, candidate,
+                               target, revision)
+    generation = transformers.GenerationConfig(
+        do_sample=False, num_beams=1, num_return_sequences=1,
+        max_new_tokens=settings["max_new_tokens"], use_cache=True,
+        return_dict_in_generate=True, output_scores=True,
+        pad_token_id=tokenizer.pad_token_id, eos_token_id=tokenizer.eos_token_id,
+        bos_token_id=tokenizer.bos_token_id)
+    cases = []
+    with torch.inference_mode():
+        for prompt in settings["prompts"]:
+            encoded = tokenizer(prompt, return_tensors="pt", padding=False, truncation=False)
+            inputs = {key: encoded[key] for key in ("input_ids", "attention_mask") if key in encoded}
+            input_len = int(inputs["input_ids"].shape[1])
+            if input_len < 1 or input_len + settings["max_new_tokens"] > spec["shapes"]["max_seq_len"]:
+                raise ValueError("Validation prompt plus requested generation exceeds the compiled max_seq_len")
+            # Models may supply sampling defaults even when GenerationConfig has default-valued fields.
+            reference = baseline.generate(**inputs, generation_config=generation, do_sample=False, num_beams=1)
+            actual = candidate.generate(**inputs, generation_config=generation, do_sample=False, num_beams=1)
+            for result in (reference, actual):
+                if not hasattr(result, "sequences") or not getattr(result, "scores", None):
+                    raise RuntimeError("SDK generate did not provide sequences and output_scores; validation cannot be certified")
+            expected_scores = reference.scores[0].detach().float().cpu()
+            actual_scores = actual.scores[0].detach().float().cpu()
+            same_shape = tuple(expected_scores.shape) == tuple(actual_scores.shape)
+            finite = bool(torch.isfinite(expected_scores).all().item() and torch.isfinite(actual_scores).all().item())
+            close = bool(same_shape and finite and torch.allclose(
+                actual_scores, expected_scores, atol=settings["atol"], rtol=settings["rtol"]))
+            max_error = float((actual_scores - expected_scores).abs().max().item()) if same_shape and finite else None
+            if max_error is not None and not math.isfinite(max_error):
+                max_error, finite, close = None, False, False
+            expected_ids = reference.sequences[:, input_len:].detach().cpu()
+            actual_ids = actual.sequences[:, input_len:].detach().cpu()
+            nonempty = int(expected_ids.numel()) > 0 and int(actual_ids.numel()) > 0
+            identical = bool(nonempty and torch.equal(expected_ids, actual_ids))
+            cases.append({
+                "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(), "input_tokens": input_len,
+                "reference_token_ids": expected_ids.tolist(), "device_token_ids": actual_ids.tolist(),
+                "token_ids_equal": identical, "first_step_scores_allclose": close,
+                "scores_finite": finite, "score_shapes_equal": same_shape, "max_abs_error": max_error,
+                "passed": identical and close,
+            })
+    passed = all(case["passed"] for case in cases)
+    return {
+        "status": "passed" if passed else "failed", "scope": "device-generation", "versions": versions,
+        "device": settings["device"], "device_target": target, "resolved_revision": revision,
+        "validation_board": _validation_board(settings["device"], target),
+        "comparison": "CPU float32 HF vs NPU: exact greedy token IDs and first-step generation score allclose",
+        "criterion": "exact",
+        "atol": settings["atol"], "rtol": settings["rtol"], "max_new_tokens": settings["max_new_tokens"],
+        "cases": cases,
+        "limitations": "Bounded batch-1 generation smoke only; does not certify full accuracy, speed, other shapes, or vLLM serving.",
+    }
+
+
+def _raw_generation(transformers: Any, tokenizer: Any, max_new_tokens: int) -> Any:
+    """Greedy generation that returns the unprocessed logits of every step.
+
+    It does not stop at an end-of-sequence token, so every prompt contributes the same number of
+    compared positions and the rows of a batch stay aligned.
+    """
+    return transformers.GenerationConfig(
+        do_sample=False, num_beams=1, use_cache=True, max_new_tokens=max_new_tokens,
+        return_dict_in_generate=True, output_logits=True, pad_token_id=tokenizer.pad_token_id,
+        eos_token_id=None, bos_token_id=tokenizer.bos_token_id)
+
+
+def _generate(model: Any, torch: Any, generation: Any, ids: Any, processors: Any = None) -> tuple[list, list]:
+    """Token IDs per row and one [rows, vocabulary] logit tensor per generated position.
+
+    ``use_model_defaults=False`` and the explicit ``do_sample=False`` keep the sampling settings a
+    checkpoint ships in generation_config.json out of the run (transformers >= 4.50 merges them).
+    """
+    extra = {} if processors is None else {"logits_processor": processors}
+    result = model.generate(input_ids=ids, attention_mask=torch.ones_like(ids), generation_config=generation,
+                            use_model_defaults=False, do_sample=False, num_beams=1, **extra)
+    tokens = result.sequences[:, ids.shape[-1]:].detach().cpu()
+    logits = getattr(result, "logits", None)
+    if not logits or len(logits) != tokens.shape[-1] or tokens.shape[-1] < 1:
+        raise RuntimeError("SDK generate did not return one raw logit vector per generated token; validation cannot be certified")
+    return tokens.tolist(), [step.detach().float().cpu() for step in logits]
+
+
+def _forcing(transformers: Any, torch: Any, rows: list, prompt_len: int) -> Any:
+    """Makes greedy generation follow the given tokens, so that every step sees the reference prefix."""
+    class Forced(transformers.LogitsProcessor):
+        def __call__(self, input_ids, scores):
+            step = input_ids.shape[-1] - prompt_len
+            forced = torch.full_like(scores, float("-inf"))
+            for row, tokens in enumerate(rows):
+                forced[row, tokens[min(step, len(tokens) - 1)]] = 0.0
+            return forced
+    return transformers.LogitsProcessorList([Forced()])
+
+
+def _step_errors(torch: Any, expected: list, actual: list) -> tuple[list, bool]:
+    """Largest absolute logit difference per compared step and whether every value was finite."""
+    errors, finite = [], True
+    for left, right in zip(expected, actual):
+        if tuple(left.shape) != tuple(right.shape) or not bool(torch.isfinite(left).all() and torch.isfinite(right).all()):
+            finite = False
+            errors.append(None)
+        else:
+            errors.append(float((right - left).abs().max()))
+    return errors, finite and len(expected) == len(actual)
+
+
+def _hardware_delta(spec: dict, settings: dict, versions: dict, torch: Any, transformers: Any, tokenizer: Any,
+                    baseline: Any, candidate: Any, target: str, revision: str) -> dict:
+    """How far the board is from the CPU model, position by position, under a declared limit.
+
+    The CPU model generates greedily. The board is then made to follow the CPU tokens (teacher
+    forcing), so every position is compared on the same prefix and one early difference does not
+    hide the rest. The board also generates freely, which gives the tokens a user would see.
+    """
+    generation = _raw_generation(transformers, tokenizer, settings["max_new_tokens"])
+    prompts = [tokenizer(prompt, return_tensors="pt", padding=False, truncation=False)["input_ids"][0].tolist()
+               for prompt in settings["prompts"]]
+    if any(not 1 <= len(tokens) <= spec["shapes"]["max_seq_len"] - settings["max_new_tokens"] for tokens in prompts):
+        raise ValueError("Validation prompt plus requested generation exceeds the compiled max_seq_len")
+    cases, positions, matches, worst, free_matches = [], 0, 0, 0.0, 0
+    with torch.inference_mode():
+        for rows in ([tokens] for tokens in prompts):
+            ids = torch.tensor(rows, dtype=torch.long)
+            input_len = int(ids.shape[1])
+            expected_ids, expected_logits = _generate(baseline, torch, generation, ids)
+            free_ids, free_logits = _generate(candidate, torch, generation, ids)
+            forced_ids, forced_logits = _generate(candidate, torch, generation, ids,
+                                                  _forcing(transformers, torch, expected_ids, input_len))
+            errors, finite = _step_errors(torch, expected_logits, forced_logits)
+            top1 = [int(step[row].argmax()) == token
+                    for row, tokens in enumerate(expected_ids) for step, token in zip(forced_logits, tokens)]
+            case_error = max((error for error in errors if error is not None), default=None)
+            first, _ = _step_errors(torch, expected_logits[:1], free_logits[:1])
+            close = finite and first[0] is not None and bool(torch.allclose(
+                free_logits[0], expected_logits[0], atol=settings["atol"], rtol=settings["rtol"]))
+            passed = finite and forced_ids == expected_ids and case_error is not None and case_error <= settings["max_abs_error"]
+            cases.append({
+                "prompt_sha256": [hashlib.sha256(json.dumps(tokens).encode()).hexdigest() for tokens in rows],
+                "batch": len(rows), "input_tokens": input_len,
+                "reference_token_ids": expected_ids, "device_token_ids": free_ids,
+                "token_ids_equal": free_ids == expected_ids, "first_step_scores_allclose": close,
+                "scores_finite": finite, "score_shapes_equal": finite, "max_abs_error": first[0],
+                "teacher_forced": {"positions": len(top1), "top1_matches": sum(top1), "max_abs_error": case_error,
+                                   "step_max_abs_error": errors},
+                "passed": passed})
+            positions += len(top1)
+            matches += sum(top1)
+            free_matches += sum(a == b for left, right in zip(expected_ids, free_ids) for a, b in zip(left, right))
+            worst = max(worst, case_error if case_error is not None else math.inf)
+    agreement = matches / positions if positions else 0.0
+    delta = {"max_abs_error": worst if math.isfinite(worst) else None, "top1_agreement": agreement,
+             "positions": positions, "free_running_token_match_rate": free_matches / positions if positions else 0.0}
+    passed = all(case["passed"] for case in cases) and agreement >= settings["min_top1_agreement"]
+    return {
+        "status": "passed" if passed else "failed", "scope": "device-generation", "versions": versions,
+        "device": settings["device"], "device_target": target, "resolved_revision": revision,
+        "validation_board": _validation_board(settings["device"], target),
+        "comparison": "CPU float32 HF vs NPU on the CPU token prefix: raw logits of every generated position "
+                      "within a declared absolute error, and a declared share of positions with the same top token",
+        "criterion": "hardware-delta",
+        "limits": {"max_abs_error": settings["max_abs_error"], "min_top1_agreement": settings["min_top1_agreement"]},
+        "hardware_delta": delta,
+        "atol": settings["atol"], "rtol": settings["rtol"], "max_new_tokens": settings["max_new_tokens"],
+        "cases": cases,
+        "limitations": "Bounded batch-1 generation on the given prompts; the limits are the user's, not a general "
+                       "accuracy guarantee. Speed, other shapes and vLLM serving are not covered.",
     }

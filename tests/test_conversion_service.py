@@ -1,4 +1,4 @@
-"""Worker protocol without accelerator SDKs."""
+"""Worker protocol and validation-state transitions without accelerator SDKs."""
 
 import importlib.util
 import json
@@ -14,6 +14,10 @@ from hetero_runtime.conversion.registry import Registry
 from hetero_runtime.conversion.spec import ConversionError
 
 
+SDK = {"optimum-rbln": "0.10.1", "rebel-compiler": "0.10.1",
+       "torch": "2.8.0", "transformers": "4.57.1"}
+
+
 class ConversionServiceTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
@@ -27,6 +31,22 @@ class ConversionServiceTests(unittest.TestCase):
             "dtype": "float32", "shapes": {"batch_size": 1, "max_seq_len": 128},
             "passes": [], "options": {},
         }
+
+    def passed_artifact(self):
+        stage = self.root / "stage"
+        (stage / "model").mkdir(parents=True)
+        (stage / "model" / "rbln_config.json").write_text(
+            '{"batch_size":1,"max_seq_len":128}', encoding="utf-8")
+        (stage / "model" / "weights.rbln").write_bytes(b"inert program")
+        manifest = self.store.publish(stage, self.spec, {
+            "entrypoint": "model", "versions": SDK, "details": {},
+            "validation": {"status": "unverified", "scope": "none"},
+        })
+        artifact_id = manifest["artifact_id"]
+        self.store.record_validation(artifact_id, {
+            "status": "passed", "scope": "device-generation", "versions": SDK,
+        })
+        return artifact_id
 
     def worker(self, response, *, code=0):
         process = Mock()
@@ -118,6 +138,50 @@ class ConversionServiceTests(unittest.TestCase):
         self.assertEqual(manifest["validation"]["scope"], "cpu-numerical")
         self.assertEqual(self.store.load(manifest["artifact_id"])["files"], manifest["files"])
         self.assertTrue((Path(manifest["job_dir"]) / "worker.log").is_file())
+
+    def test_worker_exception_invalidates_previous_passed_validation(self):
+        artifact_id = self.passed_artifact()
+        with patch.object(service, "run_worker", side_effect=ConversionError("validation failure")):
+            with self.assertRaises(ConversionError):
+                service.validate_artifact(artifact_id, registry=self.store.root)
+        self.assertEqual(self.store.load(artifact_id)["validation"]["status"], "failed")
+
+    def test_invalid_timeout_leaves_existing_validation_unchanged(self):
+        artifact_id = self.passed_artifact()
+        before = self.store.load(artifact_id)["validation"]
+        for timeout in (0, -1, float("nan"), float("inf")):
+            with self.subTest(timeout=timeout), patch.object(service.subprocess, "Popen") as popen:
+                with self.assertRaises(ConversionError):
+                    service.validate_artifact(artifact_id, registry=self.store.root, timeout=timeout)
+                popen.assert_not_called()
+                self.assertEqual(self.store.load(artifact_id)["validation"], before)
+
+    def test_compilation_validation_sdk_mismatch_records_failed(self):
+        artifact_id = self.passed_artifact()
+        report = {"status": "passed", "scope": "device-generation",
+                  "versions": {**SDK, "rebel-compiler": "0.10.2"}}
+        with patch.object(service, "run_worker", return_value=report):
+            result = service.validate_artifact(artifact_id, registry=self.store.root)
+        self.assertEqual(result["validation"]["status"], "failed")
+        self.assertIn("rebel-compiler", result["validation"]["reason"])
+
+    def test_failed_numerical_validation_stays_failed(self):
+        artifact_id = self.passed_artifact()
+        report = {"status": "failed", "scope": "device-generation", "versions": SDK,
+                  "reason": "output mismatch"}
+        with patch.object(service, "run_worker", return_value=report):
+            result = service.validate_artifact(artifact_id, registry=self.store.root)
+        self.assertEqual(result["validation"]["status"], "failed")
+        self.assertEqual(result["validation"]["reason"], "output mismatch")
+
+    def test_successful_device_report_is_recorded_for_same_artifact(self):
+        artifact_id = self.passed_artifact()
+        report = {"status": "passed", "scope": "device-generation", "versions": SDK}
+        with patch.object(service, "run_worker", return_value=report):
+            result = service.validate_artifact(artifact_id, registry=self.store.root)
+        self.assertEqual(result["artifact_id"], artifact_id)
+        self.assertEqual(result["validation"]["artifact_id"], artifact_id)
+        self.assertEqual(result["validation"]["status"], "passed")
 
 
 if __name__ == "__main__":

@@ -21,6 +21,7 @@ MODULE = RUNTIME / "conversion" / "vendor.py"
 specification = importlib.util.spec_from_file_location("vendor_under_test", MODULE)
 vendor = importlib.util.module_from_spec(specification)
 specification.loader.exec_module(vendor)
+DEVICE_TARGET = vendor._device_target
 COMMIT = "a" * 40
 VERSIONS = {"rebel-compiler": "0.10.1", "optimum-rbln": "0.10.1", "torch": "2.9.0", "transformers": "4.57.3"}
 
@@ -106,6 +107,11 @@ def sdk_fixture(*, tokens=None, scores=None, version="0.10.1", reference_scores=
 
 
 class VendorContractTests(unittest.TestCase):
+    def setUp(self):
+        device_patch = patch.object(vendor, "_device_target", return_value="RBLN-CA22")
+        self.device_query = device_patch.start()
+        self.addCleanup(device_patch.stop)
+
     def test_compile_is_aot_only_pins_commit_and_saves_complete_model(self):
         sdk, _, model, _ = sdk_fixture()
         with tempfile.TemporaryDirectory() as folder, patch.object(vendor, "_capabilities", return_value=sdk):
@@ -160,6 +166,67 @@ class VendorContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "rbln_config"):
                 vendor.compile_model(build_spec(), Path(folder))
 
+    def test_success_requires_device_execution_scores_and_generated_tokens(self):
+        sdk, baseline, model, tokenizer = sdk_fixture()
+        with tempfile.TemporaryDirectory() as folder, patch.object(vendor, "_capabilities", return_value=sdk):
+            vendor.compile_model(build_spec(), Path(folder))
+            result = vendor.validate_model(build_spec(), Path(folder), {"prompts": ["Hello"], "device": 3})
+        self.assertEqual(result["status"], "passed")
+        self.assertEqual(result["scope"], "device-generation")
+        self.assertEqual(result["versions"], VERSIONS)
+        self.assertEqual(result["cases"][0]["max_abs_error"], 0.0)
+        baseline.generate.assert_called_once()
+        model.generate.assert_called_once()
+        for model_call in (baseline.generate.call_args, model.generate.call_args):
+            self.assertIs(model_call.kwargs["do_sample"], False)
+            self.assertEqual(model_call.kwargs["num_beams"], 1)
+        self.assertEqual(tokenizer.pad_token_id, tokenizer.eos_token_id)
+        self.assertEqual(sdk[2].AutoModelForCausalLM.from_pretrained.call_args.kwargs["revision"], COMMIT)
+        reload_kwargs = sdk[3].RBLNAutoModelForCausalLM.from_pretrained.call_args.kwargs
+        self.assertEqual(reload_kwargs["rbln_device"], 3)
+        self.assertIs(reload_kwargs["rbln_create_runtimes"], True)
+        self.assertIs(reload_kwargs["export"], False)
+
+    def test_tokens_scores_nonfinite_and_empty_output_each_fail(self):
+        cases = [{"tokens": [3, 5]}, {"scores": [[100.0, 0.3]]},
+                 {"scores": [[float("nan"), 0.3]]}, {"tokens": []}]
+        for case in cases:
+            with self.subTest(case=case):
+                sdk, _, _, _ = sdk_fixture(**case)
+                with tempfile.TemporaryDirectory() as folder, patch.object(vendor, "_capabilities", return_value=sdk):
+                    vendor.compile_model(build_spec(), Path(folder))
+                    result = vendor.validate_model(build_spec(), Path(folder), {"prompts": ["Hello"]})
+                    self.assertEqual(result["status"], "failed")
+                    json.dumps(result, allow_nan=False)
+
+    def test_version_drift_prevents_device_validation(self):
+        sdk, baseline, model, _ = sdk_fixture()
+        with tempfile.TemporaryDirectory() as folder, patch.object(vendor, "_capabilities", return_value=sdk):
+            vendor.compile_model(build_spec(), Path(folder))
+            sdk[0]["torch"] = "2.9.1"
+            with self.assertRaisesRegex(RuntimeError, "differs.*torch"):
+                vendor.validate_model(build_spec(), Path(folder), {})
+        baseline.generate.assert_not_called()
+        model.generate.assert_not_called()
+
+    def test_missing_scores_never_claims_validation(self):
+        sdk, _, model, _ = sdk_fixture()
+        model.generate.return_value = SimpleNamespace(sequences=Tensor([[1, 2, 3]]))
+        with tempfile.TemporaryDirectory() as folder, patch.object(vendor, "_capabilities", return_value=sdk):
+            vendor.compile_model(build_spec(), Path(folder))
+            with self.assertRaisesRegex(RuntimeError, "output_scores"):
+                vendor.validate_model(build_spec(), Path(folder), {"prompts": ["Hello"]})
+
+    def test_context_overflow_and_invalid_tolerance_are_rejected(self):
+        sdk, _, model, _ = sdk_fixture()
+        with tempfile.TemporaryDirectory() as folder, patch.object(vendor, "_capabilities", return_value=sdk):
+            vendor.compile_model(build_spec(), Path(folder))
+            for request in ({"atol": float("inf")}, {"rtol": -1}, {"device": -1}, {"prompts": []},
+                            {"max_new_tokens": 100}):
+                with self.subTest(request=request), self.assertRaises(ValueError):
+                    vendor.validate_model(build_spec(), Path(folder), request)
+        model.generate.assert_not_called()
+
     def test_sdk_missing_or_mismatched_versions_fail_without_imports(self):
         for versions in ({}, dict(VERSIONS, **{"rebel-compiler": "0.11.0"}),
                          dict(VERSIONS, **{"optimum-rbln": "0.9.1"})):
@@ -167,6 +234,16 @@ class VendorContractTests(unittest.TestCase):
                     patch.object(vendor.importlib, "import_module") as imports:
                 with self.assertRaises(RuntimeError): vendor._capabilities()
                 imports.assert_not_called()
+
+    def test_device_discovery_requires_available_ca22(self):
+        for available, target in ((False, "RBLN-CA22"), (True, "RBLN-CA12")):
+            rebel = SimpleNamespace(npu_is_available=Mock(return_value=available), get_npu_name=Mock(return_value=target))
+            with self.subTest(available=available, target=target), patch.object(vendor.importlib, "import_module", return_value=rebel):
+                with self.assertRaises(RuntimeError): DEVICE_TARGET(2)
+        rebel = SimpleNamespace(npu_is_available=Mock(return_value=True), get_npu_name=Mock(return_value="RBLN-CA22"))
+        with patch.object(vendor.importlib, "import_module", return_value=rebel):
+            self.assertEqual(DEVICE_TARGET(2), "RBLN-CA22")
+        rebel.get_npu_name.assert_called_once_with(2)
 
     def test_worker_writes_failure_protocol_and_nonzero_exit(self):
         with tempfile.TemporaryDirectory() as folder:

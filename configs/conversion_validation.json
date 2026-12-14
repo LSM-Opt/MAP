@@ -1,0 +1,7 @@
+{
+  "prompts": ["The capital of South Korea is", "Compute 2 + 2:", "Hello, my name is"],
+  "max_new_tokens": 8,
+  "atol": 0.02,
+  "rtol": 0.02,
+  "device": 0
+}

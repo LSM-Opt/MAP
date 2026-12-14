@@ -75,3 +75,42 @@ def compile_model(spec, *, registry, python=None, timeout=7200):
             raise
         manifest = store.publish(Path(temporary), spec, result)
     return {**manifest, "job_dir": str(job)}
+
+
+def _sdk_agrees(manifest, report):
+    """Marks a report failed when it ran with another SDK than the one that compiled the build."""
+    versions = report.get("versions", {})
+    for package in ("optimum-rbln", "rebel-compiler", "torch", "transformers"):
+        if not manifest["versions"].get(package) or versions.get(package) != manifest["versions"][package]:
+            report = {**report, "status": "failed", "reason": f"컴파일/검증 SDK 불일치: {package}"}
+    return report
+
+
+def validate_artifact(artifact_id, *, registry, python=None, validation=None, timeout=7200):
+    """Runs the build on the board and compares it with the CPU model."""
+    validate_timeout(timeout)
+    store = Registry(registry)
+    manifest = store.load(artifact_id)
+    if manifest["spec"]["backend"] != "rbln-optimum":
+        raise ConversionError("부분 그래프 검증은 compile 단계에서 수행합니다. 이 명령은 rbln-optimum 전체 모델용입니다.")
+    if validation is not None and not isinstance(validation, dict):
+        raise ConversionError("validation은 객체여야 합니다.")
+    from .vendor import _validation_request
+    try:
+        _validation_request(validation or {})
+    except (ValueError, OverflowError) as exc:
+        raise ConversionError(f"검증 설정 오류: {exc}") from exc
+    job = store.root / "jobs" / uuid.uuid4().hex
+    # An unsuccessful rerun invalidates a previously passed result, rather than retaining stale evidence.
+    store.record_validation(artifact_id, {"status": "unverified", "scope": "none", "reason": "validation in progress"})
+    try:
+        report = run_worker("validate", {"spec": manifest["spec"],
+                            "artifact_dir": str(store.artifact_path(artifact_id)),
+                            "validation": validation or {}}, python=python, directory=job, timeout=timeout)
+        if report.get("status") not in {"passed", "failed"} or report.get("scope") != "device-generation":
+            raise ConversionError("worker가 올바른 장치 생성 검증 결과를 반환하지 않았습니다.")
+        report = _sdk_agrees(manifest, report)
+        return {**store.record_validation(artifact_id, report), "job_dir": str(job)}
+    except BaseException:
+        store.record_validation(artifact_id, {"status": "failed", "scope": "none", "reason": "validation worker failed", "job_dir": str(job)})
+        raise
