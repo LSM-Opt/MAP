@@ -46,6 +46,7 @@ The package version in the source is **0.1.0**. The implementation provides a su
 - **Process isolation:** Starts one engine process per selected device. The parent process does not import vLLM, PyTorch, or vendor accelerator libraries. Engine Python paths are configured per vendor; multiple device processes can share the same environment.
 - **HTTP gateway:** Exposes completion, chat completion, model listing, health, status, and per-engine metrics endpoints. Completion responses include the selected devices in `x-unified-vllm-devices`.
 - **Offline text generation:** Provides `LLM.generate()` and a limited `SamplingParams` class. Prompts in a Python list are processed sequentially and returned in input order.
+- **Model conversion:** Rewrites, compiles, validates, and registers models for NPUs with `compile`, `validate-artifact`, and `artifacts`, and serves only registered builds that passed validation on a board. See the [model conversion guide](docs/conversion.md).
 - **NVIDIA prefill/decode (P/D):** Supports an explicit two-GPU profile using vLLM's `NixlConnector`. Automatic selection never enables P/D.
 
 In ordinary serving, each request goes to one engine using round-robin selection. The simulator's `least_load`, `earliest_finish`, and `slo_energy` policies are not connected to the CLI or `LLM` inference paths.
@@ -94,7 +95,7 @@ Package presence and an accepted version do not establish that a particular mode
 
 - **NVIDIA:** Pass a model identifier or local model path supported by the selected vLLM environment.
 - **Mobilint:** Configure an explicit mapping from the public model identifier to a converted model under `RUNTIMES.mobilint.models`. For example, the bundled configuration maps `Qwen/Qwen3-0.6B` to `mobilint/Qwen3-0.6B`. A mapping does not verify download access or model availability.
-- **Rebellions:** Configure an existing optimum-rbln artifact directory containing `rbln_config.json` under `RUNTIMES.rebellions.models`, or pass that directory as the model. Only artifacts compiled for one board per engine are accepted. Multiple independent one-board engines are supported. The runtime reads compiled batch, sequence-length, and KV block settings; requested batch and sequence limits cannot exceed the compiled limits when those limits are present.
+- **Rebellions:** Configure an existing optimum-rbln artifact directory containing `rbln_config.json` under `RUNTIMES.rebellions.models`, or pass that directory as the model. Only artifacts compiled for one board per engine are accepted. Multiple independent one-board engines are supported. The runtime reads compiled batch, sequence-length, and KV block settings; requested batch and sequence limits cannot exceed the compiled limits when those limits are present. To compile and validate an artifact with Unified-vLLM and pin it by ID, use `RUNTIMES.rebellions.artifacts` as described in the [model conversion guide](docs/conversion.md).
 
 Model weights, tokenizers, converted models, and compiled artifacts are not included in this repository. Their licenses and access requirements are separate from this project's license.
 
@@ -287,10 +288,14 @@ MAP/
 ├── pyproject.toml
 ├── requirements.txt
 ├── configs/
-│   └── meta_demo.yaml
+│   ├── meta_demo.yaml, meta_artifact.example.yaml
+│   └── conversion_*.json     # Build and validation examples
+├── docs/
+│   └── conversion.md, conversion.ko.md
 ├── tests/                    # Unit tests; no accelerator needed
 ├── tools/
-│   └── all-smi-npu/          # all-smi NPU patch, build.sh, LICENSE.all-smi
+│   ├── all-smi-npu/          # all-smi NPU patch, build.sh, LICENSE.all-smi
+│   └── make_ca22_mlp_spec.py
 └── unified_vLLM/
     ├── __init__.py, __main__.py
     ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
@@ -298,7 +303,8 @@ MAP/
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py
     │   ├── online.py, offline.py, processes.py
-    │   └── worker.py, vllm_cli.py, errors.py, __init__.py, requirements.txt
+    │   ├── worker.py, vllm_cli.py, errors.py, __init__.py, requirements.txt
+    │   └── conversion/       # Model conversion, compilation, validation, registry
     └── hetero-scheduler/     # Installed as hetero_scheduler
         └── pyproject.toml, core.py, selectors.py, __init__.py, requirements.txt
 ```

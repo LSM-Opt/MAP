@@ -14,6 +14,7 @@ venv/
 # Host-specific configuration (unified_vllm setup / recommend-config write these)
 configs/meta_local.yaml
 configs/opt_meta.yaml
+configs/*.local.yaml
 
 # Measurement runs, logs, compiled models and conversion artifacts
 runs/

@@ -46,6 +46,7 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 - **프로세스 격리:** 선택한 장치마다 엔진 프로세스를 하나씩 띄웁니다. 부모 프로세스는 vLLM, PyTorch, 벤더 가속기 라이브러리를 import하지 않습니다. 엔진 Python 경로는 벤더별로 설정하며, 여러 장치 프로세스가 같은 환경을 공유할 수 있습니다.
 - **HTTP 게이트웨이:** completion, chat completion, 모델 목록, health, status, 엔진별 metrics 엔드포인트를 제공합니다. completion 응답의 `x-unified-vllm-devices`에 선택된 장치가 들어갑니다.
 - **오프라인 텍스트 생성:** `LLM.generate()`와 기능을 줄인 `SamplingParams` 클래스를 제공합니다. Python 리스트로 준 프롬프트는 순서대로 처리하고 입력 순서대로 돌려줍니다.
+- **모델 변환:** `compile`, `validate-artifact`, `artifacts` 명령으로 NPU용 모델을 변환·컴파일·검증·등록하고, 보드 검증을 통과한 등록 산출물만 서빙합니다. [모델 변환 안내](docs/conversion.ko.md)를 보세요.
 - **NVIDIA 프리필/디코드(P/D):** vLLM의 `NixlConnector`를 쓰는 GPU 두 장짜리 프로파일을 명시적으로 지정할 때만 지원합니다. 자동 선택은 P/D를 켜지 않습니다.
 
 일반 서빙에서는 라운드로빈으로 각 요청을 엔진 하나에 보냅니다. 시뮬레이터의 `least_load`, `earliest_finish`, `slo_energy` 정책은 CLI나 `LLM` 추론 경로에 연결되어 있지 않습니다.
@@ -94,7 +95,7 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 
 - **NVIDIA:** 선택한 vLLM 환경이 지원하는 모델 식별자나 로컬 모델 경로를 넘깁니다.
 - **Mobilint:** `RUNTIMES.mobilint.models`에 공개 모델 식별자에서 변환된 모델로 가는 매핑을 명시합니다. 예를 들어 기본 설정은 `Qwen/Qwen3-0.6B`를 `mobilint/Qwen3-0.6B`로 매핑합니다. 매핑은 다운로드 권한이나 모델 존재 여부를 확인하지 않습니다.
-- **Rebellions:** `rbln_config.json`이 있는 optimum-rbln 산출물 디렉터리를 `RUNTIMES.rebellions.models`에 지정하거나, 그 디렉터리를 모델로 넘깁니다. 엔진 하나가 보드 한 장을 쓰도록 컴파일된 산출물만 받습니다. 보드 한 장짜리 독립 엔진 여러 개는 지원합니다. 런타임은 컴파일된 배치, 시퀀스 길이, KV 블록 설정을 읽으며, 컴파일된 한도가 있으면 요청한 배치·시퀀스 한도는 그 값을 넘을 수 없습니다.
+- **Rebellions:** `rbln_config.json`이 있는 optimum-rbln 산출물 디렉터리를 `RUNTIMES.rebellions.models`에 지정하거나, 그 디렉터리를 모델로 넘깁니다. 엔진 하나가 보드 한 장을 쓰도록 컴파일된 산출물만 받습니다. 보드 한 장짜리 독립 엔진 여러 개는 지원합니다. 런타임은 컴파일된 배치, 시퀀스 길이, KV 블록 설정을 읽으며, 컴파일된 한도가 있으면 요청한 배치·시퀀스 한도는 그 값을 넘을 수 없습니다. Unified-vLLM으로 컴파일·검증한 산출물을 ID로 고정해 쓰려면 [모델 변환 안내](docs/conversion.ko.md)의 `RUNTIMES.rebellions.artifacts`를 사용하세요.
 
 모델 가중치, 토크나이저, 변환된 모델, 컴파일 산출물은 이 저장소에 들어 있지 않습니다. 이것들의 라이선스와 접근 조건은 이 프로젝트의 라이선스와 별개입니다.
 
@@ -287,10 +288,14 @@ MAP/
 ├── pyproject.toml
 ├── requirements.txt
 ├── configs/
-│   └── meta_demo.yaml
+│   ├── meta_demo.yaml, meta_artifact.example.yaml
+│   └── conversion_*.json     # 빌드·검증 예시
+├── docs/
+│   └── conversion.md, conversion.ko.md
 ├── tests/                    # 단위 테스트. 가속기 불필요
 ├── tools/
-│   └── all-smi-npu/          # all-smi NPU 패치, build.sh, LICENSE.all-smi
+│   ├── all-smi-npu/          # all-smi NPU 패치, build.sh, LICENSE.all-smi
+│   └── make_ca22_mlp_spec.py
 └── unified_vLLM/
     ├── __init__.py, __main__.py
     ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
@@ -298,7 +303,8 @@ MAP/
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py
     │   ├── online.py, offline.py, processes.py
-    │   └── worker.py, vllm_cli.py, errors.py, __init__.py, requirements.txt
+    │   ├── worker.py, vllm_cli.py, errors.py, __init__.py, requirements.txt
+    │   └── conversion/       # 모델 변환, 컴파일, 검증, 산출물 저장소
     └── hetero-scheduler/     # hetero_scheduler로 설치
         └── pyproject.toml, core.py, selectors.py, __init__.py, requirements.txt
 ```
