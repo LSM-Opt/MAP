@@ -99,10 +99,11 @@ The unit tests in `tests/` use Python's `unittest` and need neither an accelerat
 python -m unittest discover -s tests
 ```
 
-Tests that run a real conversion on the CPU are skipped when PyTorch is not installed. To include them, install the CPU build used by CI in a separate development environment:
+Tests that run a real conversion on the CPU are skipped when PyTorch or Transformers is not installed. To include them, install the versions used by CI in a separate development environment:
 
 ```bash
 python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install transformers==4.57.6
 ```
 
 GitHub Actions ([tests.yml](.github/workflows/tests.yml)) runs the same command on Python 3.10 and 3.12 for every pull request and every push to `main`. A passing run says nothing about behavior on a real accelerator.

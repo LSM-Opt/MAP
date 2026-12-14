@@ -1,0 +1,12 @@
+{
+  "schema_version": 1,
+  "kind": "model-graph",
+  "backend": "torch-hf",
+  "model": "builtin:qwen3-tiny",
+  "revision": "1",
+  "target": "cpu",
+  "dtype": "float32",
+  "shapes": {"max_seq_len": 128},
+  "passes": ["fuse-gate-up", "decompose-silu"],
+  "options": {"seed": 2026, "max_new_tokens": 8, "prompt_lengths": [5, 17, 33]}
+}

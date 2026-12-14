@@ -35,6 +35,13 @@ def dispatch(operation: str, request: dict) -> dict:
             raise ValueError("output_dir must be absolute")
         graph = importlib.import_module("hetero_runtime.conversion.graph")
         return graph.run_graph(spec, output_dir)
+    if backend == "torch-hf":
+        if operation != "compile":
+            raise ValueError("torch-hf validation runs during compile")
+        output_dir = Path(request["output_dir"])
+        if not output_dir.is_absolute():
+            raise ValueError("output_dir must be absolute")
+        return importlib.import_module("hetero_runtime.conversion.hf_graph").run_hf_graph(spec, output_dir)
     raise ValueError(f"Unsupported conversion backend: {backend!r}")
 
 

@@ -4,6 +4,7 @@ import copy
 import json
 import math
 from pathlib import Path
+import re
 
 from ..errors import UnifiedVLLMError
 
@@ -95,6 +96,44 @@ def validate_spec(value):
             allowed |= {"validate_device", "device"}
         if set(spec["options"]) - allowed:
             raise ConversionError("지원하지 않는 부분 그래프 옵션입니다.")
+    elif backend == "torch-hf":
+        # Registered FX passes over every gated MLP of a real HF causal LM, checked on the CPU.
+        from .passes import PASSES
+        if (spec["kind"], spec["target"]) != ("model-graph", "cpu"):
+            raise ConversionError("torch-hf: kind=model-graph, target=cpu가 필요합니다.")
+        if spec["dtype"] not in {"float32", "bfloat16"}:
+            raise ConversionError("torch-hf dtype은 float32 또는 bfloat16입니다.")
+        if not spec["passes"] or len(set(spec["passes"])) != len(spec["passes"]) or set(spec["passes"]) - PASSES.keys():
+            raise ConversionError(f"passes는 중복 없는 등록 규칙 목록이어야 합니다: {sorted(PASSES)}")
+        if not spec["model"].startswith("builtin:"):
+            if Path(spec["model"]).exists() or not re.fullmatch(
+                r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)?", spec["model"]
+            ):
+                raise ConversionError("torch-hf requires a Hub model ID; a local path does not identify a Hub commit")
+            if not re.fullmatch(r"[0-9a-f]{40}", spec["revision"]):
+                raise ConversionError("Hub 모델은 재현을 위해 40자리 commit revision이 필요합니다.")
+        elif spec["model"] != "builtin:qwen3-tiny":
+            raise ConversionError("내장 모델은 builtin:qwen3-tiny만 있습니다.")
+        elif spec["revision"] != "1":
+            raise ConversionError("builtin:qwen3-tiny requires revision 1")
+        if set(shape) != {"max_seq_len"}:
+            raise ConversionError("torch-hf shapes에는 max_seq_len만 지정합니다.")
+        positive_int(shape["max_seq_len"], "max_seq_len")
+        allowed = {"seed", "atol", "rtol", "max_new_tokens", "prompt_lengths", "timing_repeats"}
+        if set(spec["options"]) - allowed:
+            raise ConversionError(f"torch-hf 옵션은 {sorted(allowed)}입니다.")
+        lengths = spec["options"].get("prompt_lengths", [5, 17, 33])
+        if not isinstance(lengths, list) or not lengths:
+            raise ConversionError("prompt_lengths는 양의 정수 목록이어야 합니다.")
+        for value in lengths:
+            positive_int(value, "prompt_lengths")
+        for key in ("max_new_tokens", "timing_repeats"):
+            if key in spec["options"]:
+                positive_int(spec["options"][key], key)
+        for key in ("atol", "rtol"):
+            value = spec["options"].get(key, 1e-4)
+            if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
+                raise ConversionError(f"{key}는 0 이상의 유한한 수여야 합니다.")
     else:
         raise ConversionError(f"지원하지 않는 backend: {backend}. Mobilint 전체 LLM 컴파일은 아직 구현하지 않았습니다.")
     try:

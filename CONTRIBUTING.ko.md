@@ -99,10 +99,11 @@ PY
 python -m unittest discover -s tests
 ```
 
-CPU에서 실제 변환을 실행하는 테스트는 PyTorch가 없으면 건너뜁니다. 이 테스트까지 실행하려면 별도 개발 환경에 CI와 같은 CPU 빌드를 설치하세요.
+CPU에서 실제 변환을 실행하는 테스트는 PyTorch나 Transformers가 없으면 건너뜁니다. 이 테스트까지 실행하려면 별도 개발 환경에 CI와 같은 버전을 설치하세요.
 
 ```bash
 python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+python -m pip install transformers==4.57.6
 ```
 
 GitHub Actions([tests.yml](.github/workflows/tests.yml))는 모든 pull request와 `main` push에서 같은 명령을 Python 3.10과 3.12로 실행합니다. 이 테스트를 통과했다고 해서 실제 가속기에서의 동작이 확인된 것은 아닙니다.
