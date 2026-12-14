@@ -1,6 +1,7 @@
 """Applies registered graph passes to every gated MLP of a real Hugging Face causal LM on CPU.
 
 The CPU experiment reloads the transformed weights and repeats the reference comparison.
+An original/rewritten MLP pair is exported for a separate CA22 experiment.
 
 Torch and transformers are imported only inside the worker process.
 """
@@ -106,6 +107,21 @@ def load_transformed_model(directory):
     return model
 
 
+def _save_probe(directory, reference, restored, module_name, tokens, torch):
+    original = reference.get_submodule(module_name)
+    hidden = original.gate_proj.in_features
+    shape = [1, tokens, hidden]
+    if tokens * hidden > 16_777_216:
+        raise ValueError("MLP probe input exceeds 16M elements")
+    sample = torch.zeros(shape, dtype=original.gate_proj.weight.dtype)
+    directory.mkdir()
+    with torch.inference_mode():
+        for name, mlp in (("original", original), ("transformed", restored.get_submodule(module_name))):
+            traced = torch.jit.trace(mlp.eval(), (sample,), check_trace=True)
+            torch.jit.save(traced, str(directory / (name + ".pt")))
+    return {"module": module_name, "shape": shape}
+
+
 def _prompts(torch, vocab, lengths, seed):
     generator = torch.Generator(device="cpu").manual_seed(seed)
     # Skip the lowest IDs, which are often special tokens.
@@ -187,10 +203,12 @@ def run_hf_graph(spec, output_dir):
                "baseline_median_ms": _forward_ms(torch, reference, ids, options["timing_repeats"]),
                "transformed_median_ms": _forward_ms(torch, candidate, ids, options["timing_repeats"]),
                "note": "CPU only; not an NPU speedup claim."}
-    details = {"artifact_kind": "model-graph", "whole_model": True, "served": False,
+    probe = _save_probe(output_dir / "probe", reference, candidate, report["modules"][0],
+                        options.get("probe_tokens", min(8, spec["shapes"]["max_seq_len"])), torch)
+    details = {"artifact_kind": "model-graph", "whole_model": True, "served": False, "mlp_probe": probe,
                "resolved_revision": revision, **report, "metrics": metrics,
                "graphs": {"before": "graph_before.txt", "after": "graph_after.txt"},
-               "checkpoint": "checkpoint"}
+               "checkpoint": "checkpoint", "ca22_probe_backend": "rbln-hf-mlp"}
     result = {"kind": "model-graph", "entrypoint": "checkpoint",
               "versions": {"torch": str(torch.__version__), "transformers": _version("transformers")},
               "validation": validation, "details": details}

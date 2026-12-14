@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from hetero_runtime.conversion.passes import PASSES, apply_passes
 from hetero_runtime.conversion.spec import ConversionError, validate_spec
@@ -89,6 +90,70 @@ class PassTests(unittest.TestCase):
             result = self.hf_graph.run_hf_graph({**SPEC, "dtype": "bfloat16"}, directory)
             self.assertTrue(all(case["passed"] for case in result["validation"]["serialized_roundtrip"]))
             self.assertEqual(result["validation"]["atol"], 1e-4)
+
+    def test_mlp_handoff_checks_both_programs_on_selected_device(self):
+        from hetero_runtime.conversion.ca22_mlp import compile_pair, make_spec
+        from hetero_runtime.conversion.registry import Registry
+        import types
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source_spec = validate_spec(SPEC)
+            result = self.hf_graph.run_hf_graph(source_spec, root / "cpu")
+            store = Registry(root / "registry")
+            manifest = store.publish(root / "cpu", source_spec, result)
+            derived = make_spec(store.root, manifest["artifact_id"], 1)
+            self.assertEqual(derived["shapes"]["input"], [1, 8, 64])
+            programs = {}
+            offsets = {"original": 0.0, "transformed": 0.0}
+            def compile_script(module, npu):
+                self.assertEqual(npu, "RBLN-CA22")
+                def save(path):
+                    programs[path] = module
+                    Path(path).write_bytes(b"mock")
+                return types.SimpleNamespace(save=save)
+            def runtime(path, device, tensor_type):
+                self.assertEqual((device, tensor_type), (1, "pt"))
+                return types.SimpleNamespace(run=lambda x: (programs[path](x) + offsets[Path(path).stem],))
+            sdk = types.SimpleNamespace(npu_is_available=lambda device_id: device_id == 1,
+                                        get_npu_name=lambda device: "RBLN-CA22",
+                                        compile_from_torchscript=compile_script, Runtime=runtime)
+            with patch.dict("sys.modules", rebel=sdk):
+                with self.assertRaisesRegex(ValueError, "differs from"):
+                    compile_pair({**derived, "shapes": {"input": [1, 8, 65]}}, root / "wrong", store.root)
+                compiled = compile_pair(derived, root / "npu", store.root)
+            self.assertEqual(compiled["entrypoint"], "transformed.rbln")
+            self.assertEqual(compiled["validation"]["device"], 1)
+            self.assertEqual(set(compiled["validation"]["checks"]),
+                             {"original_npu", "transformed_npu", "transformed_cpu", "rewrite_on_npu"})
+            self.assertTrue(all(check["status"] == "passed" for check in compiled["validation"]["checks"].values()))
+            self.assertEqual(compiled["details"]["metrics"]["iterations"], 40)
+            self.assertEqual(len(programs), 2)
+            self.assertFalse(compiled["details"]["compiler_placement"]["transformed"]["available"])
+
+            for transformed_offset, rewrite_status in ((1.0, "passed"), (2.0, "failed")):
+                with self.subTest(transformed_offset=transformed_offset):
+                    offsets.update(original=1.0, transformed=transformed_offset)
+                    out = root / f"offset-{int(transformed_offset)}"
+                    with patch.dict("sys.modules", rebel=sdk), \
+                         patch("hetero_runtime.conversion.ca22_mlp._timings") as timings:
+                        failed = compile_pair(derived, out, store.root)
+                    timings.assert_not_called()
+                    self.assertEqual(json.loads((out / "mlp_result.json").read_text()), failed)
+                    self.assertEqual(failed["validation"]["status"], "failed")
+                    self.assertIsNone(failed["details"]["metrics"])
+                    checks = failed["validation"]["checks"]
+                    self.assertEqual({key: check["status"] for key, check in checks.items()},
+                                     {"transformed_cpu": "passed", "original_npu": "failed",
+                                      "transformed_npu": "failed", "rewrite_on_npu": rewrite_status})
+                    cpu_zeros = next(case for case in checks["original_npu"]["cases"] if case["case"] == "zeros")
+                    self.assertEqual(cpu_zeros["max_abs_reference"], 0.0)
+                    self.assertIsNone(cpu_zeros["relative_l2_error"])
+                    zeros = next(case for case in checks["rewrite_on_npu"]["cases"] if case["case"] == "zeros")
+                    self.assertEqual(zeros["max_abs_reference"], 1.0)
+                    self.assertEqual(zeros["max_abs_error"], transformed_offset - 1.0)
+                    self.assertEqual(zeros["relative_l2_error"], transformed_offset - 1.0)
+                    self.assertEqual(zeros["violating_elements"], 0 if rewrite_status == "passed" else zeros["elements"])
 
 
 if __name__ == "__main__":

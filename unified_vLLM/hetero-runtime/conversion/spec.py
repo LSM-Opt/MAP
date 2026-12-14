@@ -119,7 +119,7 @@ def validate_spec(value):
         if set(shape) != {"max_seq_len"}:
             raise ConversionError("torch-hf shapes에는 max_seq_len만 지정합니다.")
         positive_int(shape["max_seq_len"], "max_seq_len")
-        allowed = {"seed", "atol", "rtol", "max_new_tokens", "prompt_lengths", "timing_repeats"}
+        allowed = {"seed", "atol", "rtol", "max_new_tokens", "prompt_lengths", "timing_repeats", "probe_tokens"}
         if set(spec["options"]) - allowed:
             raise ConversionError(f"torch-hf 옵션은 {sorted(allowed)}입니다.")
         lengths = spec["options"].get("prompt_lengths", [5, 17, 33])
@@ -127,13 +127,35 @@ def validate_spec(value):
             raise ConversionError("prompt_lengths는 양의 정수 목록이어야 합니다.")
         for value in lengths:
             positive_int(value, "prompt_lengths")
-        for key in ("max_new_tokens", "timing_repeats"):
+        for key in ("max_new_tokens", "timing_repeats", "probe_tokens"):
             if key in spec["options"]:
                 positive_int(spec["options"][key], key)
+        if spec["options"].get("probe_tokens", min(8, shape["max_seq_len"])) > shape["max_seq_len"]:
+            raise ConversionError("probe_tokens exceeds max_seq_len")
         for key in ("atol", "rtol"):
             value = spec["options"].get(key, 1e-4)
             if type(value) not in (int, float) or not math.isfinite(value) or value < 0:
                 raise ConversionError(f"{key}는 0 이상의 유한한 수여야 합니다.")
+    elif backend == "rbln-hf-mlp":
+        if (spec["kind"], spec["target"], spec["dtype"]) != ("subgraph", "CA22", "float32"):
+            raise ConversionError(f"{backend} requires subgraph / CA22 / float32")
+        options = spec["options"]
+        expected = {"source_artifact", "module", "device"}
+        if set(options) != expected:
+            raise ConversionError(f"{backend} needs options {sorted(expected)}")
+        if not isinstance(options["source_artifact"], str) or not re.fullmatch(r"[0-9a-f]{64}", options["source_artifact"]):
+            raise ConversionError("source_artifact must identify a CPU model-graph build")
+        if not isinstance(options["module"], str) or not options["module"]:
+            raise ConversionError("module must name the source MLP")
+        if type(options["device"]) is not int or options["device"] < 0:
+            raise ConversionError("device must be a nonnegative integer")
+        dims = shape.get("input")
+        if set(shape) != {"input"} or not isinstance(dims, list) or len(dims) != 3:
+            raise ConversionError("shapes.input must be [1, tokens, hidden_size]")
+        for dim in dims:
+            positive_int(dim, "input dimension")
+        if dims[0] != 1 or math.prod(dims) > 16_777_216:
+            raise ConversionError("MLP experiment requires batch size one and at most 16M input elements")
     else:
         raise ConversionError(f"지원하지 않는 backend: {backend}. Mobilint 전체 LLM 컴파일은 아직 구현하지 않았습니다.")
     try:
