@@ -288,6 +288,7 @@ MAP/
 ├── requirements.txt
 ├── configs/
 │   └── meta_demo.yaml
+├── tests/                    # 단위 테스트. 가속기 불필요
 ├── tools/
 │   └── all-smi-npu/          # all-smi NPU 패치, build.sh, LICENSE.all-smi
 └── unified_vLLM/
@@ -302,7 +303,7 @@ MAP/
         └── pyproject.toml, core.py, selectors.py, __init__.py, requirements.txt
 ```
 
-저장소에는 아직 자동 테스트나 CI 설정이 없습니다. 개발 중 확인 방법과 하드웨어 검증 안내는 [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md)를 보세요.
+단위 테스트는 `python -m unittest discover -s tests`로 실행합니다. GitHub Actions가 모든 pull request와 `main` push에서 같은 테스트를 실행하며, 가속기는 사용하지 않습니다. 개발 중 확인 방법과 하드웨어 검증 안내는 [CONTRIBUTING.ko.md](CONTRIBUTING.ko.md)를 보세요.
 
 ## 기여와 라이선스
 

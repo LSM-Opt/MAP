@@ -57,7 +57,7 @@ Do not commit `configs/meta_local.yaml`, virtual environments, model artifacts, 
 - Keep changes to routing, readiness, backend versions, and P/D restrictions explicit. Round-robin serving and the simulator's other policies are distinct code paths.
 - Sanitize examples and diagnostics shared publicly. Do not include authentication tokens, private prompts, usernames, private email addresses, hostnames, or machine-specific paths.
 
-No formatter, linter, test runner, or CI workflow is configured yet. Do not describe a new check as an existing project requirement until it has been added to the repository.
+No formatter or linter is configured yet. Do not describe a new check as an existing project requirement until it has been added to the repository.
 
 ## Validation
 
@@ -91,7 +91,23 @@ assert not any(name in sys.modules for name in ("vllm", "torch"))
 PY
 ```
 
-There is no automated test suite yet. For runtime changes, add focused tests for the changed behavior and document how to run them. Useful targets include discovery parsing, duplicate YAML keys, device mapping, missing runtimes, P/D request validation, readiness, and cleanup after failure.
+### Automated tests
+
+The unit tests in `tests/` use Python's `unittest` and need neither an accelerator nor a vendor SDK; vendor APIs are replaced by mocks. Run them from the repository root:
+
+```bash
+python -m unittest discover -s tests
+```
+
+Tests that run a real conversion on the CPU are skipped when PyTorch is not installed. To include them, install the CPU build used by CI in a separate development environment:
+
+```bash
+python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+```
+
+GitHub Actions ([tests.yml](.github/workflows/tests.yml)) runs the same command on Python 3.10 and 3.12 for every pull request and every push to `main`. A passing run says nothing about behavior on a real accelerator.
+
+For runtime changes, add focused tests for the changed behavior. Useful targets that are not covered yet include discovery parsing, duplicate YAML keys, device mapping, missing runtimes, P/D request validation, readiness, and cleanup after failure.
 
 ### Checks requiring accelerators
 

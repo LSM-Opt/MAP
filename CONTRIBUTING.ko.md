@@ -57,7 +57,7 @@ python -m pip install -r requirements.txt
 - 라우팅, 준비 상태, 백엔드 버전, P/D 제약에 대한 변경은 명시적으로 드러내세요. 라운드로빈 서빙과 시뮬레이터의 다른 정책은 서로 다른 코드 경로입니다.
 - 공개하는 예시와 진단 출력은 정리하세요. 인증 토큰, 비공개 프롬프트, 사용자 이름, 개인 이메일 주소, 호스트 이름, 장치 고유 경로를 넣지 마세요.
 
-formatter, linter, 테스트 실행기, CI workflow는 아직 설정되어 있지 않습니다. 저장소에 추가되기 전까지는 새 검사를 기존 프로젝트 요구 사항처럼 설명하지 마세요.
+formatter와 linter는 아직 설정되어 있지 않습니다. 저장소에 추가되기 전까지는 새 검사를 기존 프로젝트 요구 사항처럼 설명하지 마세요.
 
 ## 검증
 
@@ -91,7 +91,23 @@ assert not any(name in sys.modules for name in ("vllm", "torch"))
 PY
 ```
 
-아직 자동 테스트는 없습니다. 런타임을 바꿀 때는 바뀐 동작에 대한 테스트를 추가하고 실행 방법을 문서에 남기세요. 탐색 결과 파싱, 중복 YAML 키, 장치 매핑, 없는 런타임, P/D 요청 검증, 준비 상태, 실패 후 정리 등이 좋은 대상입니다.
+### 자동 테스트
+
+`tests/`의 단위 테스트는 Python `unittest`를 사용하며, 가속기나 벤더 SDK 없이 실행됩니다. 벤더 API는 mock으로 대체합니다. 저장소 루트에서 실행하세요.
+
+```bash
+python -m unittest discover -s tests
+```
+
+CPU에서 실제 변환을 실행하는 테스트는 PyTorch가 없으면 건너뜁니다. 이 테스트까지 실행하려면 별도 개발 환경에 CI와 같은 CPU 빌드를 설치하세요.
+
+```bash
+python -m pip install torch==2.9.0 --index-url https://download.pytorch.org/whl/cpu
+```
+
+GitHub Actions([tests.yml](.github/workflows/tests.yml))는 모든 pull request와 `main` push에서 같은 명령을 Python 3.10과 3.12로 실행합니다. 이 테스트를 통과했다고 해서 실제 가속기에서의 동작이 확인된 것은 아닙니다.
+
+런타임을 바꿀 때는 바뀐 동작에 대한 테스트를 추가하세요. 탐색 결과 파싱, 중복 YAML 키, 장치 매핑, 없는 런타임, P/D 요청 검증, 준비 상태, 실패 후 정리 등 아직 테스트가 없는 부분이 좋은 대상입니다.
 
 ### 가속기가 필요한 검사
 

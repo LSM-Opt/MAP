@@ -288,6 +288,7 @@ MAP/
 ├── requirements.txt
 ├── configs/
 │   └── meta_demo.yaml
+├── tests/                    # Unit tests; no accelerator needed
 ├── tools/
 │   └── all-smi-npu/          # all-smi NPU patch, build.sh, LICENSE.all-smi
 └── unified_vLLM/
@@ -302,7 +303,7 @@ MAP/
         └── pyproject.toml, core.py, selectors.py, __init__.py, requirements.txt
 ```
 
-The repository does not yet include an automated test suite or CI configuration. See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and hardware validation guidance.
+Run the unit tests with `python -m unittest discover -s tests`; GitHub Actions runs them on every pull request and every push to `main`. They do not use an accelerator. See [CONTRIBUTING.md](CONTRIBUTING.md) for development checks and hardware validation guidance.
 
 ## Contributing and license
 
