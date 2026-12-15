@@ -12,7 +12,7 @@ import sys
 
 from .config import AUTO, DeviceRequest, Profile, default_config, load_profile, load_runtimes
 from .conversion.binding import check_artifact_device, check_artifact_runtime, resolve_artifacts
-from .cost import OBJECTIVES, board_profiles, evaluate, match_engine_profile
+from .cost import OBJECTIVES, accuracy_from_artifact, board_profiles, evaluate, match_engine_profile
 from .devices import VENDORS, Device, Inventory, discover_devices, map_devices
 from .errors import (ConfigurationError, DeviceNotFoundError, RuntimeMissingError,
                      UnsupportedConfigurationError)
@@ -251,10 +251,21 @@ def auto_profile(model, runtimes, inventory):
 
 
 def candidate_profiles(model, mapping, runtimes, profiles):
-    """The given measurements that were made on each mapped board, for this model and build."""
-    return {logical: board_profiles(profiles, model, device,
-                                    runtimes.get(device.vendor, {}).get("_artifact", {}).get("artifact_id"))
-            for logical, device in mapping.items()}
+    """Measurements made on each mapped board, for this model and build: the given ones and those
+    stored with a pinned artifact. The accuracy of an artifact is read from its present validation,
+    which may be newer than the measurement.
+    """
+    result = {}
+    for logical, device in mapping.items():
+        artifact = runtimes.get(device.vendor, {}).get("_artifact")
+        if artifact is None:
+            result[logical] = board_profiles(profiles, model, device, None)
+            continue
+        stored = artifact.get("cost_profiles", {}).values()
+        accuracy = accuracy_from_artifact(artifact, device=device)
+        result[logical] = [{**profile, "accuracy": accuracy} for profile in
+                           board_profiles([*profiles, *stored], model, device, artifact["artifact_id"])]
+    return result
 
 
 def select_by_cost(engines, profile, candidates, missing, selection):

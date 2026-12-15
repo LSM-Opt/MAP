@@ -172,3 +172,13 @@ class Registry:
         parent = self.root / "artifacts"
         return [self.load(path.name) for path in sorted(parent.iterdir())
                 if path.is_dir() and re.fullmatch(r"[0-9a-f]{64}", path.name)] if parent.exists() else []
+
+    def record_cost(self, artifact_id, profile):
+        """Attach a measured cost profile (cost.py), one per board. The artifact ID is unchanged."""
+        from ..cost import device_key, validate_profile
+        validate_profile(profile)
+        if profile.get("artifact_id") != artifact_id:
+            raise ConversionError("비용 프로파일의 artifact_id가 다릅니다.")
+        with self._edit_manifest(artifact_id) as manifest:
+            manifest.setdefault("cost_profiles", {})[device_key(profile)] = profile
+        return manifest

@@ -12,7 +12,9 @@ prompt being prefilled stops the running sequences).
 ``evaluate`` turns profiles into a ranked choice for a workload and a service-level objective
 (SLO). A measured workload uses its own point; any other length uses the nearest one and is marked
 ``extrapolated``. The ranking describes one request at a time and leaves queueing to the router.
-``prepare_plan`` uses it to decide which devices the automatic configuration starts.
+The accuracy of a compiled artifact comes from its validation on the same board.
+
+``prepare_plan`` uses the ranking to decide which devices the automatic configuration starts.
 """
 
 from datetime import datetime, timezone
@@ -153,6 +155,9 @@ def estimate(profile, inputs, outputs):
         energy = None if active is None else active * e2e
         incremental = None if active is None or idle is None else max(active - idle, 0.0) * e2e
     accuracy = profile["accuracy"]
+    if accuracy["source"] == "artifact-validation" and not _same_board(
+            accuracy.get("validation_board"), profile["device"]["vendor"], profile["device"]["identifier"]):
+        accuracy = {"source": "unmeasured"}
     rate = accuracy.get("token_match_rate") if accuracy["source"] != "unmeasured" else None
     return {"ttft_s": point["ttft_s"], "tpot_s": point["tpot_s"], "e2e_s": e2e,
             "j_per_token": None if energy is None else energy / outputs,
@@ -239,6 +244,54 @@ def evaluate(profiles, workload, *, objective="energy", slo=None, min_accuracy=N
     return result
 
 
+def _token_rows(ids):
+    if not isinstance(ids, list) or not ids:
+        return None
+    if isinstance(ids[0], int):
+        ids = [ids]
+    if all(isinstance(row, list) and all(type(x) is int for x in row) for row in ids):
+        return ids
+    return None
+
+
+def _same_board(board, vendor, identifier):
+    return (isinstance(board, dict) and board.get("source") == "driver-uuid"
+            and board.get("vendor") == vendor and isinstance(board.get("identifier"), str)
+            and board["identifier"].casefold() == identifier.casefold())
+
+
+def accuracy_from_artifact(artifact, *, device=None):
+    """Share of greedy tokens that equal those of the CPU model, position by position, from the
+    recorded validation. Missing and extra tokens count as mismatches. With ``device``, a
+    validation made on another board is returned as evidence only and the accuracy stays unmeasured.
+    """
+    unknown = {"source": "unmeasured", "token_match_rate": None}
+    report = (artifact or {}).get("validation", {})
+    cases = report.get("cases") or []
+    if report.get("scope") != "device-generation" or report.get("status") not in ("passed", "failed") or not cases:
+        return unknown
+    matches = total = 0
+    for case in cases:
+        expected = _token_rows(case.get("reference_token_ids"))
+        actual = _token_rows(case.get("device_token_ids"))
+        if expected is None or actual is None or len(expected) != len(actual):
+            return unknown
+        for reference, candidate in zip(expected, actual):
+            matches += sum(a == b for a, b in zip(reference, candidate))
+            total += max(len(reference), len(candidate))
+    if not total:
+        return unknown
+    errors = [case["max_abs_error"] for case in cases if case.get("max_abs_error") is not None]
+    board = report.get("validation_board")
+    evidence = {"source": "artifact-validation", "token_match_rate": matches / total, "compared_tokens": total,
+                "matched_tokens": matches, "max_abs_score_error": max(errors) if errors else None,
+                "validation_scope": report["scope"], "validation_board": board,
+                "artifact_id": artifact.get("artifact_id")}
+    if device is not None and not _same_board(board, device.vendor, device.identifier):
+        return {**unknown, "artifact_validation": evidence}
+    return evidence
+
+
 def launch_environment(env):
     return {name: str(env[name]) for name in PERFORMANCE_ENV if name in (env or {})}
 
@@ -255,7 +308,7 @@ def new_profile(model, device, engine_args, artifact, grid, power, max_model_len
         "artifact_id": None if artifact is None else artifact.get("artifact_id"),
         "engine_args": engine_args, "measured_at": datetime.now(timezone.utc).isoformat(),
         "concurrency": 1, "performance": {"grid": grid, "max_model_len": max_model_len, **(performance or {})},
-        "power": power, "accuracy": {"source": "unmeasured", "token_match_rate": None},
+        "power": power, "accuracy": accuracy_from_artifact(artifact, device=device),
     })
 
 

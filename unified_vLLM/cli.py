@@ -184,6 +184,9 @@ def run_profile(args):
             path = output / name.replace("/", "--").replace(" ", "-")
             write_json(path, result)
             written.append(str(path))
+            if artifact is not None:
+                reference = plan.profile.runtimes[device.vendor]["artifacts"][plan.model]
+                Registry(reference["registry"]).record_cost(artifact["artifact_id"], result)
     finally:
         runtime.close()
     print(json.dumps({"profiles": written}, ensure_ascii=False, indent=2))
@@ -226,7 +229,7 @@ def main(argv=None):
     artifacts = commands.add_parser("artifacts", help="산출물 목록 또는 지정 ID의 manifest 출력 (무결성 검사 포함)")
     artifacts.add_argument("--registry", required=True)
     artifacts.add_argument("--id")
-    profile = commands.add_parser("profile", help="엔진을 띄워 장치별 비용 프로파일(TTFT·TPOT·보드 전력) 측정")
+    profile = commands.add_parser("profile", help="엔진을 띄워 장치별 비용 프로파일(TTFT·TPOT·보드 전력·정확도) 측정")
     profile.add_argument("--model", required=True)
     profile.add_argument("--config")
     profile.add_argument("--idx", type=profile_index, default=AUTO)
@@ -259,7 +262,8 @@ def main(argv=None):
     for command in (plan_command, serve):
         add_objective_arguments(command, "all")
         command.add_argument("--cost-profiles", metavar="PATH",
-                             help="objective가 all이 아닐 때 장치를 고르는 데 쓸 profile 결과 파일 또는 디렉터리")
+                             help="objective가 all이 아닐 때 장치를 고르는 데 쓸 profile 결과 파일 또는 디렉터리. "
+                                  "산출물에 기록된 측정값은 주지 않아도 씁니다.")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
