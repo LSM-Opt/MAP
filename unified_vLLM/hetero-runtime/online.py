@@ -31,6 +31,14 @@ def engine_device_info(spec, profile):
     }
 
 
+def engine_slots(spec):
+    """Sequences this engine runs at once: its max_num_seqs, which for CA22 defaults to the compiled
+    batch size. None when the option is not set and the engine's own default applies.
+    """
+    value = spec.engine_args.get("max_num_seqs")
+    return value if type(value) is int and value > 0 else None
+
+
 def engine_cli_args(options):
     arguments = []
     for name, value in options.items():

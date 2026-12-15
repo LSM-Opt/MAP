@@ -20,7 +20,7 @@ from hetero_runtime.cost import parse_workload
 from hetero_runtime.devices import VENDORS, discover_devices
 from hetero_runtime.errors import ConfigurationError, UnifiedVLLMError
 from hetero_runtime.local_setup import run_setup
-from hetero_runtime.online import OnlineRuntime
+from hetero_runtime.online import OnlineRuntime, engine_slots
 from hetero_runtime.plan import prepare_plan
 from hetero_runtime.processes import bind_listener
 from hetero_runtime.profiler import profile_engine
@@ -87,10 +87,27 @@ def run_profile(args):
     grid = [parse_workload(item) for item in args.grid.split(",") if item.strip()]
     if not grid or args.repeats < 1 or not 0 <= args.idle_seconds < math.inf:
         raise ConfigurationError("grid는 하나 이상, repeats는 1 이상, idle-seconds는 0 이상이어야 합니다.", stage="cost")
+    if args.concurrency not in ("auto", "off") and not (args.concurrency.isdecimal() and int(args.concurrency) > 0):
+        raise ConfigurationError("concurrency는 auto, off 또는 양의 정수입니다.", stage="cost")
+    concurrency_workload = parse_workload(args.concurrency_workload)
+    if concurrency_workload[1] < 2:
+        raise ConfigurationError("concurrency-workload의 출력은 2토큰 이상이어야 합니다.", stage="cost")
     plan = prepare_plan(args.model, args.config, args.idx)
     if plan.profile.pd_disaggregation:
         raise ConfigurationError("PD 프로파일의 엔진은 단독으로 요청을 처리하지 않아 측정할 수 없습니다.", stage="cost",
                                  action="장치마다 독립 엔진을 띄우는 프로파일이나 --idx auto를 사용하세요.")
+    levels = {}
+    for spec in plan.engines:
+        limit = spec.engine_args.get("max_model_len")
+        longest = max([*grid, *([] if args.concurrency == "off" else [concurrency_workload])], key=sum)
+        if type(limit) is int and sum(longest) > limit:
+            raise ConfigurationError(f"{spec.logical}의 max_model_len={limit}보다 긴 측정 길이입니다: {longest[0]}:{longest[1]}",
+                                     stage="cost")
+        # auto: up to the number of sequences this engine runs at once.
+        slots = engine_slots(spec)
+        levels[spec.logical] = {"auto": slots, "off": None}.get(args.concurrency, args.concurrency)
+        if slots and levels[spec.logical] and int(levels[spec.logical]) > slots:
+            raise ConfigurationError(f"{spec.logical}은 동시에 {slots}개까지 처리합니다. concurrency를 줄이세요.", stage="cost")
     output = Path(args.output)
     output.mkdir(parents=True, exist_ok=True)
     runtime = OnlineRuntime(plan, args.startup_timeout)
@@ -98,11 +115,15 @@ def run_profile(args):
     try:
         runtime.start()
         for engine in runtime.engines:
+            level = levels[engine.spec.logical]
             artifact = plan.profile.runtimes.get(engine.spec.device.vendor, {}).get("_artifact")
             result = profile_engine(engine, plan.model, grid, repeats=args.repeats,
-                                    idle_seconds=args.idle_seconds, artifact=artifact)
+                                    idle_seconds=args.idle_seconds, artifact=artifact,
+                                    slots=engine_slots(engine.spec), concurrency=None if level is None else int(level),
+                                    concurrency_workload=concurrency_workload)
             device = engine.spec.device
-            path = output / (f"{plan.model}__{device.name}__{device.index}".replace("/", "--") + ".json")
+            name = f"{plan.model}__{device.name}__{device.index}.json"
+            path = output / name.replace("/", "--").replace(" ", "-")
             write_json(path, result)
             written.append(str(path))
     finally:
@@ -156,6 +177,10 @@ def main(argv=None):
     profile.add_argument("--repeats", type=int, default=3)
     profile.add_argument("--idle-seconds", type=float, default=10.0, help="유휴 전력을 재는 시간")
     profile.add_argument("--startup-timeout", type=float, default=600)
+    profile.add_argument("--concurrency", default="auto",
+                         help="동시 실행 측정 수준. auto(기본): 엔진의 max_num_seqs까지(정해져 있지 않으면 측정 안 함), "
+                              "off: 측정 안 함, N: 1~N")
+    profile.add_argument("--concurrency-workload", default="128:512", help="동시 실행 측정에 쓰는 입력:출력 토큰 수")
     serve = commands.add_parser("serve", help="OpenAI 호환 서버 실행")
     serve.add_argument("--model", required=True)
     serve.add_argument("--config", help=f"기본: {LOCAL_CONFIG}이 있으면 그 파일, 없으면 {DEFAULT_CONFIG}")

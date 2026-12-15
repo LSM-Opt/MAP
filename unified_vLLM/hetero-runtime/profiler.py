@@ -4,8 +4,13 @@ For each engine, one at a time: board power at idle, then for every (input, outp
 few sequential streamed /v1/completions requests with a fixed output length. TTFT is the first
 streamed token, TPOT the mean gap of the remaining tokens, and board power is sampled in the
 background during the requests. Energy is that of the board, not of the host.
+
+An engine that runs several sequences at once can then be measured with 1..N simultaneous streams
+(decode step time and board power per level) and with a long prompt started next to a running
+stream (does prefill stop the others?). The grid alone describes a single sequence.
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import math
@@ -126,6 +131,7 @@ def stream_once(client, engine, model, prompt_ids, output_tokens, timeout):
     first = last = usage = finish = None
     observed = 0
     done = False
+    gaps = []
 
     def invalid(message):
         return InferenceError(f"{engine.spec.logical}: 측정에 쓸 수 없는 응답입니다: {message}", stage="profile")
@@ -166,6 +172,8 @@ def stream_once(client, engine, model, prompt_ids, output_tokens, timeout):
                         if count != 1:
                             raise invalid("first chunk contains multiple tokens; use stream_interval=1")
                         first = now
+                    else:
+                        gaps.append(now - last)
                     last = now
                     observed += count
                 finish = choice.get("finish_reason")
@@ -177,7 +185,10 @@ def stream_once(client, engine, model, prompt_ids, output_tokens, timeout):
     if usage.get("prompt_tokens", len(prompt_ids)) != len(prompt_ids):
         raise invalid("prompt token count differs from workload")
     return {"ttft_s": first - start, "tpot_s": (last - first) / (tokens - 1) if tokens > 1 else 0.0,
-            "e2e_s": end - start, "completion_tokens": tokens, "started_at": start}
+            "e2e_s": end - start, "completion_tokens": tokens, "started_at": start,
+            # The median gap is the decode step; the largest gap shows a stall behind another prefill.
+            "gap_p50_s": statistics.median(gaps) if gaps else None, "gap_max_s": max(gaps) if gaps else None,
+            "first_at": first, "ended_at": end}
 
 
 def request_energy(samples, start, duration):
@@ -190,9 +201,67 @@ def request_energy(samples, start, duration):
     return math.fsum((t2 - t1) * (w1 + w2) / 2 for (t1, w1), (t2, w2) in zip(points, points[1:]))
 
 
+def measure_concurrency(client, engine, model, workload, slots, sampler, rng, timeout):
+    """Decode step time and board power with 1..slots streams running at the same time."""
+    inputs, outputs = workload
+    levels = {}
+    for level in range(1, slots + 1):
+        prompts = [[rng.randrange(1000, 20000) for _ in range(inputs)] for _ in range(level)]
+        with sampler:
+            start = time.perf_counter()
+            with ThreadPoolExecutor(max_workers=level) as pool:
+                runs = list(pool.map(lambda prompt: stream_once(client, engine, model, prompt, outputs, timeout), prompts))
+            end = time.perf_counter()
+        # Power while every stream decodes: after the last first token and before the first stream ends.
+        window = (max(run["first_at"] for run in runs), min(run["ended_at"] for run in runs))
+        watts = [value for moment, value in sampler.samples if window[0] <= moment <= window[1]]
+        if sampler.error is not None or len(watts) < 2:
+            watts = []
+        levels[str(level)] = {"step_s": statistics.median(run["gap_p50_s"] for run in runs),
+                              "tpot_s": statistics.median(run["tpot_s"] for run in runs),
+                              "ttft_s": sorted(run["ttft_s"] for run in runs),
+                              "tokens_per_s": level * outputs / (end - start),
+                              "active_w": statistics.mean(watts) if watts else None, "power_samples": len(watts)}
+        logger.info("profile %s concurrency=%s step_s=%s", engine.spec.logical, level, levels[str(level)]["step_s"])
+    return {"workload": workload_key(inputs, outputs), "levels": levels}
+
+
+def measure_prefill(client, engine, model, intruder_input, rng, timeout, *, victim_input=128, victim_output=512,
+                    delay=0.5):
+    """Starts a long prompt next to a running stream and reports how long that stream stops.
+
+    ``exclusive`` is true when the stall covers most of the newcomer's time to first token, i.e.
+    the engine prefills alone. ``overhead_s`` is the rest of that time (HTTP, tokenization, the
+    first decode step), which is not spent on the prompt itself.
+    """
+    victim_prompt = [rng.randrange(1000, 20000) for _ in range(victim_input)]
+    intruder_prompt = [rng.randrange(1000, 20000) for _ in range(intruder_input)]
+
+    def late():
+        time.sleep(delay)
+        return stream_once(client, engine, model, intruder_prompt, 8, timeout)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        running = pool.submit(stream_once, client, engine, model, victim_prompt, victim_output, timeout)
+        newcomer = pool.submit(late)
+        victim, intruder = running.result(), newcomer.result()
+    overlapped = victim["ended_at"] > intruder["first_at"]
+    stall = max(victim["gap_max_s"] - victim["gap_p50_s"], 0.0)
+    ratio = stall / intruder["ttft_s"] if intruder["ttft_s"] > 0 else 0.0
+    exclusive = overlapped and ratio >= 0.5
+    return {"exclusive": exclusive, "overhead_s": max(intruder["ttft_s"] - stall, 0.0) if exclusive else 0.0,
+            "intruder_input": intruder_input, "intruder_ttft_s": intruder["ttft_s"],
+            "victim_gap_max_s": victim["gap_max_s"], "victim_gap_p50_s": victim["gap_p50_s"],
+            "stall_ratio": ratio, "overlapped": overlapped}
+
+
 def profile_engine(engine, model, grid, *, repeats=3, idle_seconds=5.0, timeout=600, seed=2026, artifact=None,
-                   client=None, sampler=None):
-    """Measures one running engine and returns its cost profile. ``grid`` lists (input, output)."""
+                   client=None, sampler=None, slots=None, concurrency=None, concurrency_workload=(128, 512)):
+    """Measures one running engine and returns its cost profile. ``grid`` lists (input, output).
+
+    ``slots`` is the number of sequences the engine runs at once, if known. With ``concurrency``
+    of 2 or more the engine is also measured with up to that many simultaneous streams and with a
+    prompt that arrives next to a running stream.
+    """
     grid = list(grid)
     if not grid or repeats < 1 or idle_seconds < 0:
         raise ValueError("a workload grid, positive repeats and nonnegative idle time are required")
@@ -243,6 +312,17 @@ def profile_engine(engine, model, grid, *, repeats=3, idle_seconds=5.0, timeout=
             total_samples += len(samples)
             points[workload_key(inputs, outputs)] = point
             logger.info("profile %s %s:%s median e2e_s=%s", engine.spec.logical, inputs, outputs, point["e2e_s"])
+        extra = {}
+        if slots or concurrency:
+            extra["slots"] = int(slots or concurrency)
+        if concurrency and concurrency > 1:
+            limit = engine.spec.engine_args.get("max_model_len") or 4096
+            extra["concurrency"] = measure_concurrency(client, engine, model, concurrency_workload,
+                                                       concurrency, sampler, rng, timeout)
+            intruder = min(max(min(1024, limit // 2), max(inputs for inputs, _ in grid)), limit - 8)
+            running = min(128, limit // 4)
+            extra["prefill"] = measure_prefill(client, engine, model, intruder, rng, timeout, victim_input=running,
+                                               victim_output=min(512, limit - running))
     except httpx.HTTPError as exc:
         raise InferenceError(f"{engine.spec.logical}: 측정 요청 실패: {type(exc).__name__}: {exc}", stage="profile") from exc
     finally:
@@ -256,5 +336,5 @@ def profile_engine(engine, model, grid, *, repeats=3, idle_seconds=5.0, timeout=
     max_len = engine.spec.engine_args.get("max_model_len") or max(i + o for i, o in grid)
     return new_profile(model, engine.spec.device, engine.spec.engine_args, artifact, points, power, int(max_len),
                        resolved_model=engine.spec.model,
-                       runtime_versions=engine.spec.runtime_versions,
+                       runtime_versions=engine.spec.runtime_versions, performance=extra,
                        launch_env=child_environment(engine.spec.env))

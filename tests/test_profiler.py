@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -131,6 +132,69 @@ class ProfileEngineTests(unittest.TestCase):
         self.assertIsNone(profiler.request_energy(samples, 1.5, 1.0))
 
 
+def run(first, tokens, gap, start=0.0, stall=0.0):
+    """The result of stream_once for a stream with an even pace and one longer gap."""
+    end = start + first + gap * (tokens - 1) + stall
+    return {"ttft_s": first, "tpot_s": (end - start - first) / (tokens - 1), "e2e_s": end - start,
+            "completion_tokens": tokens, "started_at": start, "gap_p50_s": gap, "gap_max_s": gap + stall,
+            "first_at": start + first, "ended_at": end}
+
+
+class ConcurrencyTests(unittest.TestCase):
+    """Two streams share an engine; timings are made up, so the arithmetic can be checked exactly."""
+    engine = SimpleNamespace(spec=engine_spec())
+
+    def test_each_level_reports_step_time_and_power_while_all_streams_decode(self):
+        active, peak, lock = [0], [], threading.Lock()
+
+        class Sampler:
+            error = None
+            # Only the two samples between 0.2 s and 1.0 s count.
+            samples = [(0.1, 999.0), (0.3, 40.0), (0.9, 60.0), (5.0, 999.0)]
+            __enter__ = __exit__ = lambda self, *_: None
+
+        def stream(client, engine, model, prompt, tokens, timeout):
+            with lock:
+                active[0] += 1
+                peak.append(active[0])
+            time.sleep(0.02)
+            with lock:
+                active[0] -= 1
+            return run(0.2, tokens, 0.8 / (tokens - 1))
+        with patch.object(profiler, "stream_once", side_effect=stream):
+            result = profiler.measure_concurrency(None, self.engine, MODEL, (16, 5), 3, Sampler(), profiler.random.Random(1), 1)
+        self.assertEqual((result["workload"], list(result["levels"])), ("16:5", ["1", "2", "3"]))
+        self.assertEqual((len(peak), max(peak)), (6, 3))  # 1 + 2 + 3 requests, three of them together
+        self.assertAlmostEqual(result["levels"]["2"]["step_s"], 0.2)
+        self.assertEqual((result["levels"]["2"]["active_w"], result["levels"]["2"]["power_samples"]), (50.0, 2))
+
+    def prefill(self, victim, newcomer):
+        def stream(client, engine, model, prompt, tokens, timeout):
+            return newcomer if len(prompt) == 1024 else victim
+        with patch.object(profiler, "stream_once", side_effect=stream):
+            return profiler.measure_prefill(None, self.engine, MODEL, 1024, profiler.random.Random(1), 1, delay=0)
+
+    def test_a_stream_that_stops_during_another_prefill_means_exclusive_prefill(self):
+        stopped = self.prefill(run(0.02, 512, 0.01, stall=0.09), run(0.10, 8, 0.01, start=0.5))
+        self.assertTrue(stopped["exclusive"])
+        self.assertAlmostEqual(stopped["overhead_s"], 0.01)  # 0.10 s to the first token, 0.09 s of it prefill
+        shared = self.prefill(run(0.02, 512, 0.01, stall=0.02), run(0.10, 8, 0.01, start=0.5))
+        self.assertEqual((shared["exclusive"], shared["overhead_s"]), (False, 0.0))
+        missed = self.prefill(run(0.02, 4, 0.01, stall=0.09), run(0.10, 8, 0.01, start=0.5))
+        self.assertEqual((missed["overlapped"], missed["exclusive"]), (False, False))
+
+    def test_the_profile_carries_slots_and_valid_concurrency_data(self):
+        measure = ProfileEngineTests()
+        result = measure.run_profile(completion, slots=4, concurrency=2, concurrency_workload=(16, 8))
+        performance = cost.validate_profile(result)["performance"]
+        self.assertEqual((performance["slots"], list(performance["concurrency"]["levels"])), (4, ["1", "2"]))
+        self.assertIn("exclusive", performance["prefill"])
+        single = measure.run_profile(completion, slots=1, concurrency=1)["performance"]
+        self.assertEqual(single["slots"], 1)
+        self.assertNotIn("concurrency", single)
+        self.assertNotIn("slots", measure.run_profile(completion)["performance"])
+
+
 class PowerSensorTests(unittest.TestCase):
     def test_rebellions_card_power_units(self):
         for raw, watts in (("25400000uW", 25.4), (25400000, 25.4), ("25400 mW", 25.4), ("25.4W", 25.4)):
@@ -162,9 +226,10 @@ class ProfileCommandTests(unittest.TestCase):
         logging.disable(logging.ERROR)
         self.addCleanup(logging.disable, logging.NOTSET)
 
-    def command(self, *arguments, pd=False):
-        plan = SimpleNamespace(model=MODEL, profile=SimpleNamespace(pd_disaggregation=pd, runtimes={}))
-        engine = SimpleNamespace(spec=engine_spec())
+    def command(self, *arguments, pd=False, **engine_args):
+        engine = SimpleNamespace(spec=engine_spec(engine_args={"max_model_len": 4096, **engine_args}))
+        plan = SimpleNamespace(model=MODEL, engines=[engine.spec],
+                               profile=SimpleNamespace(pd_disaggregation=pd, runtimes={}))
         profile = {"model": MODEL, "measured": True}
         with patch.object(cli, "prepare_plan", return_value=plan), \
                 patch.object(cli, "OnlineRuntime") as runtime, \
@@ -184,6 +249,23 @@ class ProfileCommandTests(unittest.TestCase):
         self.assertEqual(self.measure.call_args.args[2], [(128, 16), (512, 16)])
         self.assertEqual(self.measure.call_args.kwargs["repeats"], 2)
         self.runtime.return_value.close.assert_called_once()
+
+    def test_concurrency_follows_the_engine_unless_given(self):
+        for arguments, engine_args, expected in (
+                ([], {"max_num_seqs": 4}, (4, 4)), ([], {}, (None, None)), (["--concurrency", "off"], {"max_num_seqs": 4}, (4, None)),
+                (["--concurrency", "2"], {"max_num_seqs": 4}, (4, 2)), (["--concurrency", "2"], {}, (None, 2))):
+            with self.subTest(arguments=arguments, engine_args=engine_args):
+                self.assertEqual(self.command(*arguments, **engine_args)[0], 0)
+                options = self.measure.call_args.kwargs
+                self.assertEqual((options["slots"], options["concurrency"]), expected)
+
+    def test_a_measurement_the_engine_cannot_run_is_rejected_before_it_starts(self):
+        for arguments, engine_args in ((["--concurrency", "5"], {"max_num_seqs": 4}), (["--concurrency", "0"], {}),
+                                       (["--concurrency-workload", "128:1"], {}), (["--grid", "4000:128"], {}),
+                                       ([], {"max_model_len": 512})):
+            with self.subTest(arguments=arguments, engine_args=engine_args):
+                self.assertEqual(self.command(*arguments, **engine_args)[0], 1)
+                self.runtime.assert_not_called()
 
     def test_bad_arguments_and_pd_profiles_stop_before_an_engine_starts(self):
         for arguments, pd in ((["--grid", "128"], False), (["--grid", ""], False), (["--repeats", "0"], False),
