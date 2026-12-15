@@ -12,6 +12,7 @@ prompt being prefilled stops the running sequences).
 ``evaluate`` turns profiles into a ranked choice for a workload and a service-level objective
 (SLO). A measured workload uses its own point; any other length uses the nearest one and is marked
 ``extrapolated``. The ranking describes one request at a time and leaves queueing to the router.
+``prepare_plan`` uses it to decide which devices the automatic configuration starts.
 """
 
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ import math
 from pathlib import Path
 
 from .errors import ConfigurationError
+from .processes import child_environment
 
 OBJECTIVES = ("all", "latency", "energy", "balanced")
 SCHEMA_VERSION = 2  # version 1 was an unpublished draft without per-request energy
@@ -255,3 +257,23 @@ def new_profile(model, device, engine_args, artifact, grid, power, max_model_len
         "concurrency": 1, "performance": {"grid": grid, "max_model_len": max_model_len, **(performance or {})},
         "power": power, "accuracy": {"source": "unmeasured", "token_match_rate": None},
     })
+
+
+def board_profiles(profiles, model, device, artifact_id):
+    """Measurements made on this board, for the requested model and build."""
+    return [p for p in profiles if p["model"] == model and p.get("artifact_id") == artifact_id
+            and all(p["device"][key] == getattr(device, key) for key in ("vendor", "name", "identifier"))]
+
+
+def match_engine_profile(profiles, engine):
+    """The latest measurement made with the settings this engine will start with, or None.
+
+    Engine options, environment, SDK versions and, without a pinned artifact, the model path must
+    all be the same: any of them can change the speed.
+    """
+    environment = launch_environment(child_environment(engine.env))
+    candidates = [p for p in profiles if p.get("engine_args") == engine.engine_args
+                  and (engine.artifact_id or p.get("resolved_model") == engine.model)
+                  and p.get("runtime_versions") == engine.runtime_versions
+                  and p.get("launch_env") == environment]
+    return max(candidates, key=lambda p: p.get("measured_at", ""), default=None)

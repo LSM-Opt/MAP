@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 
 class LLM:
     def __init__(self, model, config=None, idx=AUTO, *,
-                 engine_options=None, startup_timeout=300, request_timeout=600):
+                 engine_options=None, startup_timeout=300, request_timeout=600, selection=None):
         for value in (startup_timeout, request_timeout):
             if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                 raise ValueError("timeout은 유한한 양수여야 합니다.")
@@ -28,7 +28,7 @@ class LLM:
         self._engines = []
         self._selector = RoundRobinSelector()
         self._closed = False
-        self.plan = prepare_plan(model, config, idx, engine_options)
+        self.plan = prepare_plan(model, config, idx, engine_options, selection=selection)
         try:
             for spec in self.plan.engines:
                 engine = OfflineEngine(spec, startup_timeout, request_timeout)

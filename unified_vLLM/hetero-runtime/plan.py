@@ -12,6 +12,7 @@ import sys
 
 from .config import AUTO, DeviceRequest, Profile, default_config, load_profile, load_runtimes
 from .conversion.binding import check_artifact_device, check_artifact_runtime, resolve_artifacts
+from .cost import OBJECTIVES, board_profiles, evaluate, match_engine_profile
 from .devices import VENDORS, Device, Inventory, discover_devices, map_devices
 from .errors import (ConfigurationError, DeviceNotFoundError, RuntimeMissingError,
                      UnsupportedConfigurationError)
@@ -54,6 +55,7 @@ class Plan:
     profile: Profile
     inventory: Inventory
     engines: list[EngineSpec]
+    selection: dict | None = None
 
     def to_dict(self):
         return asdict(self)
@@ -248,11 +250,70 @@ def auto_profile(model, runtimes, inventory):
     return Profile(AUTO, False, devices, None, None, runtimes), mapping
 
 
-def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
+def candidate_profiles(model, mapping, runtimes, profiles):
+    """The given measurements that were made on each mapped board, for this model and build."""
+    return {logical: board_profiles(profiles, model, device,
+                                    runtimes.get(device.vendor, {}).get("_artifact", {}).get("artifact_id"))
+            for logical, device in mapping.items()}
+
+
+def select_by_cost(engines, profile, candidates, missing, selection):
+    """Rank compatible measurements only after effective engine options and SDKs are known."""
+    keyed = []
+    for engine in engines:
+        found = match_engine_profile(candidates[engine.logical], engine)
+        if found is None:
+            missing.append(f"{engine.device.name}({engine.device.identifier}): 실행 설정·모델·SDK·환경 변수가 측정 때와 다름")
+            continue
+        cap = engine.engine_args.get("max_model_len")
+        if type(cap) is int:
+            performance = found["performance"]
+            found = {**found, "performance": {**performance, "max_model_len": min(cap, performance["max_model_len"])}}
+        keyed.append((engine, found))
+    if not keyed:
+        raise ConfigurationError(f"목표 기반 선택에 쓸 비용 프로파일이 없습니다: {missing}", stage="cost",
+                                 action="각 장치에서 unified_vllm profile을 먼저 실행하세요.")
+    result = evaluate([item for _, item in keyed], selection["workload"], objective=selection["objective"],
+                      slo=selection.get("slo"), min_accuracy=selection.get("min_accuracy"),
+                      candidate_ids=[engine.logical for engine, _ in keyed])
+    chosen = set(result.get("selected_logical", []))
+    selected = [engine for engine, _ in keyed if engine.logical in chosen]
+    if not selected:
+        raise DeviceNotFoundError(f"비용 모델이 선택한 장치가 없습니다: {result['reason']}", stage="cost",
+                                  action="SLO, 정확도 하한, workload를 확인하세요.")
+    result["excluded_without_profile"] = missing
+    keep = {engine.logical for engine in selected}
+    profile = replace(profile, devices={logical: request for logical, request in profile.devices.items() if logical in keep})
+    logger.info("cost selection objective=%s workload=%s selected=%s reason=%s", result["objective"],
+                result["workload"], result["selected"], result["reason"])
+    return profile, selected, result
+
+
+def check_selection(selection):
+    """None when every device is kept, else the checked request for a choice by objective."""
+    if selection is None:
+        return None
+    known = {"objective", "workload", "slo", "min_accuracy", "profiles"}
+    if not isinstance(selection, dict) or set(selection) - known or selection.get("objective") not in OBJECTIVES:
+        raise ConfigurationError(f"selection에는 {sorted(known)}를 쓰고 objective는 {OBJECTIVES} 중 하나입니다.", stage="config")
+    if selection["objective"] == "all":
+        return None
+    return {"workload": (128, 128), "profiles": [], **selection}
+
+
+def prepare_plan(model, config=None, idx=AUTO, engine_options=None, selection=None):
+    """``selection`` lets the automatic configuration start only the device that the cost model
+    chooses: ``objective`` (latency, energy or balanced), ``workload`` (input, output tokens),
+    ``slo`` in seconds, ``min_accuracy`` and ``profiles`` (cost.load_profiles).
+    """
     if not isinstance(model, str) or not model.strip():
         raise ConfigurationError("model은 비어 있지 않은 문자열이어야 합니다.", stage="config")
     if engine_options is not None and not isinstance(engine_options, dict):
         raise ConfigurationError("engine_options는 딕셔너리여야 합니다.", stage="config")
+    selection = check_selection(selection)
+    if selection and not (type(idx) is str and idx == AUTO):
+        raise ConfigurationError("목표 기반 장치 선택은 자동 구성(--idx auto)에서만 씁니다. IDX는 장치를 직접 고정합니다.",
+                                 stage="config")
     if config is None:
         config = default_config()
     logger.info("config=%s", config)
@@ -272,10 +333,14 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
         mapping = map_devices(profile, inventory)
     logger.info("profile model=%s idx=%s pd=%s devices=%s", model, idx, profile.pd_disaggregation,
                 {logical: device.name for logical, device in mapping.items()})
-    engines = []
+    candidates = candidate_profiles(model, mapping, runtimes, selection["profiles"]) if selection else None
+    engines, missing = [], []
     checked = {}
     for logical, device in mapping.items():
         logger.info("mapping %s -> %s %s index=%s", logical, device.name, device.identifier, device.index)
+        if candidates is not None and not candidates[logical]:
+            missing.append(f"{device.name}({device.identifier}): 이 보드·모델의 비용 프로파일 없음")
+            continue
         runtime = profile.runtimes.get(device.vendor, {})
         check_artifact_device(runtime, device)
         python = runtime.get("python") or sys.executable
@@ -324,6 +389,9 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
                                   artifact_id=runtime.get("_artifact", {}).get("artifact_id"),
                                   runtime_versions=checked[key]))
 
+    report = None
+    if selection:
+        profile, engines, report = select_by_cost(engines, profile, candidates, missing, selection)
     if profile.pd_disaggregation:
         if len({spec.model for spec in engines}) != 1 or len({spec.python for spec in engines}) != 1:
             raise UnsupportedConfigurationError("PD에는 같은 모델과 같은 Python 환경이 필요합니다.", stage="plan")
@@ -343,4 +411,4 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
                 "kv_connector_extra_config": {"kv_lease_duration": 120},
             }
             logger.info("pd role=%s logical=%s device=%s connector=NIXL", spec.role, spec.logical, spec.device.identifier)
-    return Plan(model, profile, inventory, engines)
+    return Plan(model, profile, inventory, engines, report)

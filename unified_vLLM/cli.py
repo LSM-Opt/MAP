@@ -116,6 +116,13 @@ def objective_options(args):
             "min_accuracy": args.min_accuracy}
 
 
+def selection_from(args):
+    """The device choice for prepare_plan. None keeps every usable device."""
+    if args.objective == "all":
+        return None
+    return {**objective_options(args), "profiles": load_profiles(args.cost_profiles) if args.cost_profiles else []}
+
+
 def run_cost(args):
     """Ranks measured devices for one workload. Needs the profile files only, not the devices."""
     profiles = load_profiles(args.profiles)
@@ -236,6 +243,10 @@ def main(argv=None):
     cost.add_argument("--profiles", required=True, help="profile이 만든 JSON 파일 또는 디렉터리")
     cost.add_argument("--model", help="여러 모델을 측정한 디렉터리에서 비교할 모델")
     add_objective_arguments(cost, "energy")
+    plan_command = commands.add_parser("plan", help="호환성 검사를 거친 실행 계획 출력 (엔진 기동 없음)")
+    plan_command.add_argument("--model", required=True)
+    plan_command.add_argument("--config")
+    plan_command.add_argument("--idx", type=profile_index, default=AUTO)
     serve = commands.add_parser("serve", help="OpenAI 호환 서버 실행")
     serve.add_argument("--model", required=True)
     serve.add_argument("--config", help=f"기본: {LOCAL_CONFIG}이 있으면 그 파일, 없으면 {DEFAULT_CONFIG}")
@@ -245,6 +256,10 @@ def main(argv=None):
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--startup-timeout", type=float, default=300)
     serve.add_argument("--request-timeout", type=float, default=600)
+    for command in (plan_command, serve):
+        add_objective_arguments(command, "all")
+        command.add_argument("--cost-profiles", metavar="PATH",
+                             help="objective가 all이 아닐 때 장치를 고르는 데 쓸 profile 결과 파일 또는 디렉터리")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)
@@ -270,6 +285,10 @@ def main(argv=None):
             result = store.load(args.id) if args.id else store.list()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "plan":
+            plan = prepare_plan(args.model, args.config, args.idx, selection=selection_from(args))
+            print(json.dumps(plan.to_dict(), ensure_ascii=False, indent=2))
+            return 0
         if args.command == "cost":
             return run_cost(args)
         if args.command == "profile":
@@ -287,7 +306,7 @@ def main(argv=None):
         if not 0 < args.port < 65536 or args.startup_timeout <= 0 or args.request_timeout <= 0 or not all(math.isfinite(v) for v in (args.startup_timeout, args.request_timeout)):
             parser.error("port는 1~65535, timeout은 양수여야 합니다.")
         listener = bind_listener(args.host, args.port)
-        plan = prepare_plan(args.model, args.config, args.idx)
+        plan = prepare_plan(args.model, args.config, args.idx, selection=selection_from(args))
         runtime = OnlineRuntime(plan, args.startup_timeout, selector=RoundRobinSelector())
 
         def terminate(signum, frame):
