@@ -220,11 +220,13 @@ def main(argv=None):
     compile_command.add_argument("--registry", required=True, help="산출물 저장소 디렉터리")
     compile_command.add_argument("--python", help="PyTorch 또는 벤더 SDK가 설치된 Python 실행 파일")
     compile_command.add_argument("--timeout", type=float, default=7200)
-    validate = commands.add_parser("validate-artifact", help="CA22 전체 모델을 장치에서 실행해 CPU 기준 모델과 비교")
+    validate = commands.add_parser("validate-artifact", help="CA22 전체 모델을 장치에서 실행해 CPU 모델 또는 변환 전 모델과 비교")
     validate.add_argument("--id", required=True, help="compile 결과의 artifact_id")
     validate.add_argument("--registry", required=True)
     validate.add_argument("--python", help="컴파일과 같은 SDK 및 장치를 사용할 Python")
     validate.add_argument("--validation", help="prompts, max_new_tokens, atol, rtol, device, criterion(exact|hardware-delta)과 그 한도를 지정한 JSON")
+    validate.add_argument("--baseline-id", help="CPU 모델 대신 같은 참조 프로파일로 만든 변환 규칙 없는 산출물과 같은 보드에서 비교 "
+                                                "(변환 규칙이 만든 차이만 측정)")
     validate.add_argument("--timeout", type=float, default=7200)
     artifacts = commands.add_parser("artifacts", help="산출물 목록 또는 지정 ID의 manifest 출력 (무결성 검사 포함)")
     artifacts.add_argument("--registry", required=True)
@@ -281,9 +283,10 @@ def main(argv=None):
         if args.command == "validate-artifact":
             result = validate_artifact(args.id, registry=args.registry, python=args.python,
                                        validation=read_json(args.validation) if args.validation else None,
-                                       timeout=args.timeout)
+                                       timeout=args.timeout, baseline_id=args.baseline_id)
             print(json.dumps(result, ensure_ascii=False, indent=2))
-            return 0 if result["validation"]["status"] == "passed" else 1
+            report = result["baseline_validation" if args.baseline_id else "validation"]
+            return 0 if report["status"] == "passed" else 1
         if args.command == "artifacts":
             store = Registry(args.registry)
             result = store.load(args.id) if args.id else store.list()

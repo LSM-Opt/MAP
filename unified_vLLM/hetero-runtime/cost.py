@@ -269,6 +269,15 @@ def accuracy_from_artifact(artifact, *, device=None):
     report = (artifact or {}).get("validation", {})
     cases = report.get("cases") or []
     if report.get("scope") != "device-generation" or report.get("status") not in ("passed", "failed") or not cases:
+        # A build that matched a rule-free baseline on a board has that baseline's accuracy.
+        chained = (artifact or {}).get("baseline_validation") or {}
+        inherited = chained.get("baseline_accuracy") or {}
+        if chained.get("status") == "passed" and inherited.get("source") == "artifact-validation":
+            evidence = {**inherited, "via_baseline": chained.get("baseline_id"), "artifact_id": artifact.get("artifact_id")}
+            board = inherited.get("validation_board")
+            if device is not None and not _same_board(board, device.vendor, device.identifier):
+                return {**unknown, "artifact_validation": evidence}
+            return evidence
         return unknown
     matches = total = 0
     for case in cases:

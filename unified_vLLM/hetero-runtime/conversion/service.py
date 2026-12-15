@@ -89,8 +89,50 @@ def _sdk_agrees(manifest, report):
     return report
 
 
-def validate_artifact(artifact_id, *, registry, python=None, validation=None, timeout=7200):
-    """Runs the build on the board and compares it with the CPU model."""
+def _validate_against_baseline(store, manifest, baseline_id, validation, python, timeout):
+    """Compares a build with a rule-free baseline build on one board. The CPU-reference result of
+    the build (``validation``) is left untouched.
+    """
+    from ..cost import accuracy_from_artifact
+    artifact_id = manifest["artifact_id"]
+    baseline = store.load(baseline_id)
+    spec, reference = manifest["spec"], baseline["spec"]
+    if reference["backend"] != "rbln-optimum" or reference["kind"] != "llm":
+        raise ConversionError("기준선은 rbln-optimum 전체 모델 산출물이어야 합니다.", stage="artifact")
+    if reference["passes"] != []:
+        raise ConversionError("기준선은 변환 규칙을 적용하지 않은(passes=[]) 산출물이어야 합니다.", stage="artifact")
+    if "reference_profile" not in spec["options"] or any(
+            spec[key] != reference[key] for key in ("model", "revision", "target", "dtype", "shapes", "options")):
+        raise ConversionError("기준선과 대상 산출물은 같은 모델·revision·형상·컴파일 프로파일로 만든 것이어야 합니다.",
+                              stage="artifact", action="같은 options.reference_profile로 passes만 다르게 컴파일하세요.")
+    job = store.root / "jobs" / uuid.uuid4().hex
+    marker = {"scope": "none", "baseline_id": baseline_id}
+    store.record_baseline_validation(artifact_id, {**marker, "status": "unverified", "reason": "validation in progress"})
+    try:
+        report = run_worker("validate-baseline", {
+            "spec": spec, "artifact_dir": str(store.artifact_path(artifact_id)), "baseline_spec": reference,
+            "baseline_dir": str(store.artifact_path(baseline_id)), "validation": validation or {}},
+            python=python, directory=job, timeout=timeout)
+        if report.get("status") not in {"passed", "failed"} or report.get("scope") != "device-baseline":
+            raise ConversionError("worker가 올바른 기준선 대비 검증 결과를 반환하지 않았습니다.")
+        report = _sdk_agrees(manifest, _sdk_agrees(baseline, report))
+        # What was known about the baseline itself when this comparison was made.
+        own = baseline["validation"]
+        report.update(baseline_id=baseline_id, baseline_accuracy=accuracy_from_artifact(baseline), baseline_validation={
+            key: own.get(key) for key in ("status", "scope", "criterion", "limits", "hardware_delta",
+                                          "validation_board", "checked_at")})
+        manifest = store.record_baseline_validation(artifact_id, report)
+        return {**manifest, "job_dir": str(job)}
+    except BaseException:
+        store.record_baseline_validation(artifact_id, {**marker, "status": "failed", "reason": "validation worker failed",
+                                                       "job_dir": str(job)})
+        raise
+
+
+def validate_artifact(artifact_id, *, registry, python=None, validation=None, timeout=7200, baseline_id=None):
+    """Runs the build on the board and compares it with the CPU model, or, with ``baseline_id``,
+    with a rule-free baseline build on the same board.
+    """
     validate_timeout(timeout)
     store = Registry(registry)
     manifest = store.load(artifact_id)
@@ -101,10 +143,14 @@ def validate_artifact(artifact_id, *, registry, python=None, validation=None, ti
     from .vendor import _validation_request
     try:
         settings = _validation_request(validation or {})
-        if settings["criterion"] == "exact" and manifest["spec"]["shapes"]["batch_size"] != 1:
+        if baseline_id is not None and settings["criterion"] != "exact":
+            raise ValueError("기준선 대비 검증은 criterion을 지정하지 않습니다 (토큰 일치와 atol/rtol).")
+        if baseline_id is None and settings["criterion"] == "exact" and manifest["spec"]["shapes"]["batch_size"] != 1:
             raise ValueError("criterion 'exact'는 batch_size=1 산출물용입니다. 'hardware-delta'와 그 한도를 지정하세요.")
     except (ValueError, OverflowError) as exc:
         raise ConversionError(f"검증 설정 오류: {exc}") from exc
+    if baseline_id is not None:
+        return _validate_against_baseline(store, manifest, baseline_id, validation, python, timeout)
     job = store.root / "jobs" / uuid.uuid4().hex
     # An unsuccessful rerun invalidates a previously passed result, rather than retaining stale evidence.
     store.record_validation(artifact_id, {"status": "unverified", "scope": "none", "reason": "validation in progress"})

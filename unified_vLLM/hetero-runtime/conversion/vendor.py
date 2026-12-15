@@ -4,6 +4,10 @@ This module imports no accelerator SDK until called inside the isolated worker.
 
 A build with ``options.reference_profile`` exports the original model or a pass-rewritten one
 from a recorded compile profile (profiled_build), so that both can be compared on one board.
+
+Validation has two references. Against the CPU model (``validate_model``) it measures what the
+hardware changes; against a rule-free baseline build on the same board
+(``validate_against_baseline``) it measures what the conversion rules change.
 API references: docs.rbln.ai/v0.10.1/software/optimum/model_api/main_class/auto_class.html
 and docs.rbln.ai/v0.10.2/software/optimum/model_api/transformers/common/common.html.
 """
@@ -357,13 +361,7 @@ def validate_model(spec: dict, artifact_dir: Path, request: dict) -> dict:
                          "use criterion 'hardware-delta' for larger batches")
     versions, torch, transformers, optimum = _capabilities()
     model_dir = Path(artifact_dir) / "model"
-    _compiled_files(model_dir)
-    provenance = json.loads((model_dir / _SOURCE_FILE).read_text(encoding="utf-8"))
-    if provenance.get("schema_version") != 1 or provenance.get("spec") != spec:
-        raise ValueError("Compiled model provenance does not match the requested specification")
-    for name in _REQUIRED:
-        if provenance.get("versions", {}).get(name) != versions[name]:
-            raise RuntimeError(f"Validation environment differs from compilation for {name}")
+    provenance = _provenance(spec, model_dir, versions)
     revision = provenance.get("resolved_revision")
     if not isinstance(revision, str) or not re.fullmatch(r"[0-9a-fA-F]{40}", revision):
         raise ValueError("Compiled model lacks a resolved immutable source revision")
@@ -566,4 +564,110 @@ def _hardware_delta(spec: dict, settings: dict, versions: dict, torch: Any, tran
         "limitations": "Bounded generation on the given prompts with the decoder of the compiled batch size; the "
                        "limits are the user's, not a general accuracy guarantee. Smaller decoder programs of a "
                        "multi-batch build, speed, other shapes and vLLM serving are not covered.",
+    }
+
+
+def _decoder_coverage(config: dict) -> tuple[list, list]:
+    """Compiled programs that generate() exercises and those it cannot reach (smaller decoders,
+    which only vLLM-RBLN selects when fewer sequences are running).
+    """
+    size = config["batch_size"]
+    others = sorted(set(config.get("decoder_batch_sizes") or [size]) - {size})
+    return ["prefill", f"decoder_batch_{size}"], [f"decoder_batch_{other}" for other in others]
+
+
+def _provenance(spec: dict, model_dir: Path, versions: dict) -> dict:
+    """The build record of a model directory, checked against its specification and the installed SDK."""
+    _compiled_files(model_dir)
+    provenance = json.loads((model_dir / _SOURCE_FILE).read_text(encoding="utf-8"))
+    if provenance.get("schema_version") != 1 or provenance.get("spec") != spec:
+        raise ValueError(f"Compiled model provenance does not match its specification: {model_dir}")
+    for name in _REQUIRED:
+        if provenance.get("versions", {}).get(name) != versions[name]:
+            raise RuntimeError(f"Validation environment differs from compilation for {name}")
+    return provenance
+
+
+def validate_against_baseline(spec: dict, artifact_dir: Path, baseline_spec: dict, baseline_dir: Path, request: dict) -> dict:
+    """Run a build and its rule-free baseline on the same board and compare tokens and raw logits.
+
+    Both come from one compile profile and differ only in the applied passes, so a difference
+    here is caused by the conversion rules, not by the hardware. The prefill program and the
+    decoder of the compiled batch size take part; the smaller decoders of a multi-batch build
+    cannot be reached through generate() and are listed as not exercised. The models are loaded
+    one after the other, because two of them may not fit on one board.
+    """
+    import gc
+
+    _check_spec(spec)
+    _check_spec(baseline_spec)
+    settings = _validation_request(request)
+    if settings["criterion"] != "exact":
+        raise ValueError("A baseline comparison uses exact tokens and atol/rtol on the logits")
+    if baseline_spec.get("passes", []) != []:
+        raise ValueError("The baseline must be a build without conversion passes")
+    same = ("model", "revision", "target", "dtype", "shapes", "options")
+    if any(spec.get(key) != baseline_spec.get(key) for key in same):
+        raise ValueError("The build and its baseline must share model, revision, shapes and compile profile")
+    versions, torch, transformers, optimum = _capabilities()
+    directories = {"baseline": Path(baseline_dir) / "model", "candidate": Path(artifact_dir) / "model"}
+    _provenance(baseline_spec, directories["baseline"], versions)
+    _provenance(spec, directories["candidate"], versions)
+    configs = {name: json.loads((path / "rbln_config.json").read_text(encoding="utf-8")) for name, path in directories.items()}
+    if configs["baseline"] != configs["candidate"]:
+        raise ValueError("The build and its baseline were compiled with different configurations")
+    size = configs["candidate"]["batch_size"]
+    exercised, unreached = _decoder_coverage(configs["candidate"])
+    target = _device_target(settings["device"])
+    tokenizers = {name: transformers.AutoTokenizer.from_pretrained(str(path), local_files_only=True, trust_remote_code=False)
+                  for name, path in directories.items()}
+    prompts = [tokenizers["candidate"].encode(prompt) for prompt in settings["prompts"]]
+    if prompts != [tokenizers["baseline"].encode(prompt) for prompt in settings["prompts"]]:
+        raise ValueError("The build and its baseline tokenize the prompts differently")
+    tokenizer = tokenizers["candidate"]
+    if tokenizer.pad_token_id is None:
+        if tokenizer.eos_token_id is None:
+            raise RuntimeError("Tokenizer needs a pad token or eos token for generation validation")
+        tokenizer.pad_token = tokenizer.eos_token
+    limit = spec["shapes"]["max_seq_len"] - settings["max_new_tokens"]
+    if any(not 1 <= len(tokens) <= limit for tokens in prompts):
+        raise ValueError("Validation prompt plus requested generation exceeds the compiled max_seq_len")
+    inputs = _input_groups(prompts, size)
+    generation = _raw_generation(transformers, tokenizer, settings["max_new_tokens"])
+    outputs = {}
+    for name, path in directories.items():
+        model = optimum.RBLNAutoModelForCausalLM.from_pretrained(
+            str(path), export=False, rbln_create_runtimes=True, rbln_device=settings["device"],
+            local_files_only=True, trust_remote_code=False)
+        with torch.inference_mode():
+            outputs[name] = [_generate(model, torch, generation, torch.tensor(rows, dtype=torch.long)) for rows in inputs]
+        del model
+        gc.collect()
+    cases, worst, identical = [], 0.0, True
+    for rows, (base_ids, base_logits), (new_ids, new_logits) in zip(inputs, outputs["baseline"], outputs["candidate"]):
+        errors, finite = _step_errors(torch, base_logits, new_logits)
+        close = finite and all(bool(torch.allclose(right, left, atol=settings["atol"], rtol=settings["rtol"]))
+                               for left, right in zip(base_logits, new_logits))
+        case_error = max((error for error in errors if error is not None), default=None)
+        same_tokens = base_ids == new_ids
+        cases.append({"batch": size, "input_tokens": len(rows[0]),
+                      "prompt_sha256": [hashlib.sha256(json.dumps(tokens).encode()).hexdigest() for tokens in rows],
+                      "baseline_token_ids": base_ids, "device_token_ids": new_ids, "token_ids_equal": same_tokens,
+                      "steps_compared": len(errors), "logits_allclose": close, "scores_finite": finite,
+                      "max_abs_error": case_error, "bit_identical": finite and case_error == 0.0,
+                      "passed": same_tokens and close})
+        worst = max(worst, case_error if case_error is not None else math.inf)
+        identical = identical and cases[-1]["bit_identical"]
+    return {
+        "status": "passed" if all(case["passed"] for case in cases) else "failed", "scope": "device-baseline",
+        "versions": versions, "device": settings["device"], "device_target": target,
+        "validation_board": _validation_board(settings["device"], target),
+        "comparison": "Rule-free baseline build vs this build on the same board: identical greedy token IDs and "
+                      "raw logits of every generated position allclose",
+        "programs": exercised, "programs_not_exercised": unreached,
+        "decoder_batches": [size], "atol": settings["atol"], "rtol": settings["rtol"],
+        "max_new_tokens": settings["max_new_tokens"], "max_abs_error": worst if math.isfinite(worst) else None,
+        "bit_identical": identical, "cases": cases,
+        "limitations": "Shows that the conversion rules did not change the result on this board for these prompts. "
+                       "How far the board is from the CPU model is the baseline's own validation.",
     }

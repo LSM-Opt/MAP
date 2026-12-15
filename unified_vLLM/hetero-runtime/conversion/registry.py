@@ -130,6 +130,8 @@ class Registry:
                 raise ValueError("파일 목록 또는 SHA-256 불일치")
             if manifest["validation"].get("artifact_id") != artifact_id:
                 raise ValueError("검증 결과의 artifact ID 불일치")
+            if manifest.get("baseline_validation", {"artifact_id": artifact_id}).get("artifact_id") != artifact_id:
+                raise ValueError("기준선 대비 검증 결과의 artifact ID 불일치")
         except (KeyError, TypeError, ValueError, AttributeError, OSError) as exc:
             raise ConversionError(f"산출물 검증 실패: {artifact_id}: {exc}", stage="artifact") from exc
         return manifest
@@ -172,6 +174,22 @@ class Registry:
         parent = self.root / "artifacts"
         return [self.load(path.name) for path in sorted(parent.iterdir())
                 if path.is_dir() and re.fullmatch(r"[0-9a-f]{64}", path.name)] if parent.exists() else []
+
+    def record_baseline_validation(self, artifact_id, report):
+        """Evidence of the comparison with a rule-free baseline build on the same board.
+
+        Kept next to ``validation`` (the CPU reference), never in place of it: the two answer
+        different questions and a build may have both.
+        """
+        if (not isinstance(report, dict) or report.get("status") not in {"passed", "failed", "unverified"}
+                or not isinstance(report.get("baseline_id"), str) or not re.fullmatch(r"[0-9a-f]{64}", report["baseline_id"])):
+            raise ConversionError("올바른 기준선 대비 검증 보고서가 필요합니다.")
+        if report["baseline_id"] == artifact_id:
+            raise ConversionError("산출물을 자기 자신과 비교할 수 없습니다.")
+        with self._edit_manifest(artifact_id) as manifest:
+            manifest["baseline_validation"] = {**report, "artifact_id": artifact_id,
+                                               "checked_at": datetime.now(timezone.utc).isoformat()}
+        return manifest
 
     def record_conversion_evidence(self, artifact_id):
         """Shows in the manifest which conversion rules reached the compiler input.
