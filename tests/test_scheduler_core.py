@@ -5,8 +5,8 @@ from dataclasses import replace
 import unittest
 
 from hetero_runtime import cost
-from hetero_scheduler import BatchEngine, Request, RoundRobinSelector, Router, nearest_grid_key
-from hetero_scheduler.core import simulate, summarize
+from hetero_scheduler import BatchEngine, Request, RoundRobinSelector, Router, nearest_grid_key, simulate_serving
+from hetero_scheduler.core import make_trace, simulate, summarize
 
 from test_cost_model import GPU, NPU
 
@@ -305,6 +305,21 @@ class BatchRouterTests(unittest.TestCase):
         self.assertEqual((engine, reason), ("NPU1", "selected"))
         self.assertEqual({item["engine"]: item["harmed"] for item in candidates}, {"NPU0": 1, "NPU1": 0})
 
+    def test_live_load_follows_the_load_among_engines_that_meet_the_targets(self):
+        router = self.router("live_load")
+        self.assertEqual([router.select(request(name), 0.0)[0] for name in "abc"], ["NPU0", "NPU1", "NPU0"])
+        self.assertEqual(router.select(request("d"), 0.0, pressure={"NPU0": 0.1, "NPU1": 0.9})[0], "NPU0")
+        # The idle board is too slow for this target, so the load does not matter.
+        slow = batch_profile(decode={"base_s": {"1": 0.050}})
+        router = Router({"NPU0": batch_profile(), "NPU1": slow}, "live_load", {"tpot_s": 0.015})
+        self.assertEqual([router.select(request(name), 0.0)[0] for name in "ab"], ["NPU0", "NPU0"])
+        _, _, reason = router.select(request("c"), 0.0)
+        self.assertEqual(reason, "no_predicted_slo_match")
+
+    def test_live_load_also_works_for_single_slot_engines(self):
+        router = Router(PROFILES, "live_load", {})
+        self.assertEqual([router.select(replace(SAMPLE, request_id=name), 0)[0] for name in "ab"], ["gpu", "npu"])
+
     def test_any_length_up_to_the_engine_limit_is_accepted(self):
         router = self.router("earliest_finish")
         self.assertIsNotNone(router.select(request("fits", 8000, 192), 0.0)[0])
@@ -361,6 +376,64 @@ class BatchRouterTests(unittest.TestCase):
         self.assertTrue(all("_job" not in item and item["slots"] == 4 for item in candidates))
         with self.assertRaises(ValueError):
             simulate([request("a")], {"NPU0": batch_profile()}, "round_robin", {})
+
+
+class ServingSimulationTests(unittest.TestCase):
+    def boards(self, **changes):
+        return {"NPU0": batch_profile(**changes), "NPU1": batch_profile(**changes)}
+
+    def test_requests_wait_for_the_first_free_slot(self):
+        trace = [request("slow", outputs=501), request("fast", outputs=51), request("third", outputs=51, arrival=0.01)]
+        rows = {row["request_id"]: row for row in simulate_serving(trace, self.boards(slots=1), "round_robin", {})["rows"]}
+        self.assertEqual([rows[name]["engine"] for name in ("slow", "fast", "third")], ["NPU0", "NPU1", "NPU1"])
+        self.assertAlmostEqual(rows["fast"]["finish_s"], 0.02 + 50 * 0.010)
+        self.assertAlmostEqual(rows["third"]["queue_s"], 0.52 - 0.01)
+        self.assertAlmostEqual(rows["third"]["ttft_s"], 0.51 + 0.02 + 0.01)  # queue, prefill, overhead
+        self.assertAlmostEqual(rows["third"]["tpot_s"], 0.010)
+
+    def test_without_a_freeze_depth_everything_is_sent_at_arrival(self):
+        trace = [request(str(index), arrival=index * 0.001) for index in range(4)]
+        result = simulate_serving(trace, self.boards(slots=1), "round_robin", {}, freeze_depth=None)
+        self.assertEqual([row["engine"] for row in result["rows"]], ["NPU0", "NPU1", "NPU0", "NPU1"])
+        self.assertTrue(all(row["queue_s"] < 1e-6 for row in result["rows"]))
+
+    def test_a_request_no_engine_can_take_does_not_block_the_queue(self):
+        trace = [request("a"), request("too long", 9000, arrival=0.001), request("b", arrival=0.002)]
+        rows = {row["request_id"]: row for row in simulate_serving(trace, {"NPU0": batch_profile(slots=1)}, "least_load", {})["rows"]}
+        self.assertEqual([rows[name]["status"] for name in ("a", "too long", "b")], ["ok", "rejected", "ok"])
+        self.assertEqual(simulate_serving([request("x", 9000)], self.boards(), "least_load", {})["rows"][0]["status"], "rejected")
+
+    def test_packing_one_board_saves_energy_and_costs_speed(self):
+        trace = [request(str(index), outputs=601, arrival=index * 0.05, slo={"ttft_s": 5.0}) for index in range(4)]
+        boards = self.boards(decode={"base_s": {"1": 0.010, "2": 0.012, "4": 0.015}})
+        spread, packed = (simulate_serving(trace, boards, policy, {}) for policy in ("least_load", "slo_energy"))
+        self.assertEqual({row["engine"] for row in packed["rows"]}, {"NPU0"})
+        energy = lambda result: sum(engine["incremental_j"] for engine in result["engines"].values())
+        self.assertLess(energy(packed), energy(spread))
+        self.assertGreater(max(row["tpot_s"] for row in packed["rows"]), max(row["tpot_s"] for row in spread["rows"]))
+        self.assertEqual(summarize(packed["rows"], packed["end_s"], {"ttft_s": 0.0})["slo_fraction"], 1.0)
+
+    def test_a_prediction_is_exact_when_nothing_else_arrives(self):
+        result = simulate_serving([request("only")], {"NPU0": batch_profile()}, "earliest_finish", {}, calibrate=True)
+        row = result["rows"][0]
+        self.assertAlmostEqual(row["candidates"][0]["ttft_s"], row["ttft_s"])
+        self.assertAlmostEqual(row["candidates"][0]["service_s"], row["e2e_s"])
+        self.assertAlmostEqual(result["calibration"]["NPU0"]["service_ratio"], 1.0)
+
+    def test_every_policy_finishes_a_random_trace(self):
+        trace = make_trace(seed=7, rate=20, count=60, token_pool=[1], input_lengths=[40, 100, 900], output_lengths=[1, 30, 200])
+        boards = self.boards(decode={"base_s": {"1": 0.010, "2": 0.012, "4": 0.020}, "per_context_token_s": 1e-6})
+        for policy in ("round_robin", "least_load", "earliest_finish", "slo_energy", "live_load"):
+            for calibrate in (False, True):
+                with self.subTest(policy=policy, calibrate=calibrate):
+                    result = simulate_serving(trace, boards, policy, {"ttft_s": 1.0, "tpot_s": 0.03}, calibrate=calibrate)
+                    self.assertTrue(all(row["status"] == "ok" and row["ttft_s"] <= row["e2e_s"] + 1e-9 for row in result["rows"]))
+                    self.assertLessEqual(max(engine["busy_s"] for engine in result["engines"].values()), result["end_s"] + 1e-6)
+                    self.assertEqual(sum(record["samples"] for record in result["calibration"].values()), 60)
+
+    def test_profiles_without_slots_are_refused(self):
+        with self.assertRaises(ValueError):
+            simulate_serving([SAMPLE], PROFILES, "round_robin", {})
 
 
 if __name__ == "__main__":

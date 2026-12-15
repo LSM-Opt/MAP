@@ -8,6 +8,7 @@ and with the tokens they hold. All numbers come from the profile, so a device th
 differently only needs a different profile.
 """
 
+import collections
 from dataclasses import asdict, dataclass
 import heapq
 import math
@@ -17,7 +18,7 @@ import statistics
 from .selectors import RoundRobinSelector
 
 
-POLICIES = ("round_robin", "least_load", "earliest_finish", "slo_energy")
+POLICIES = ("round_robin", "least_load", "earliest_finish", "slo_energy", "live_load")
 # Floating-point slack when a simulated segment ends exactly at a requested time.
 EPSILON = 1e-9
 
@@ -245,6 +246,9 @@ class Router:
 
     Report the first token with ``observe`` and the end with ``complete``. With ``calibrate`` the
     ratio of observed to predicted times corrects later predictions of the same engine.
+
+    ``live_load`` takes the least occupied engine among those predicted to meet the targets of the
+    new and of the running requests.
     """
 
     def __init__(self, profiles, policy, slo, *, snap_to_grid=False, calibrate=False):
@@ -396,13 +400,24 @@ class Router:
                                **({"grid_key": key} if self.snap_to_grid else {})})
         return candidates
 
-    def select(self, request, now, allowed=None):
-        """``allowed`` limits this choice to a set of engine names, such as those with a free slot."""
+    def select(self, request, now, allowed=None, *, pressure=None):
+        """``allowed`` limits this choice to a set of engine names, such as those with a free slot.
+        ``pressure`` gives ``live_load`` a measured load per engine, for example the utilization of
+        the board. Without it the share of occupied slots is used.
+        """
         candidates = self.candidates(request, now, allowed)
         if not candidates:
             return None, [], "no_capable_profiled_engine"
         fallback = False
-        if self.policy == "round_robin":
+        if self.policy == "live_load":
+            if pressure is None:
+                pressure = {name: self.outstanding(name) / self.profiles[name].get("slots", 1) for name in self.profiles}
+            eligible = [item for item in candidates if item["meets_slo"] and not item.get("harmed")]
+            fallback = not eligible
+            selected = min(eligible or candidates, key=lambda item: (
+                item.get("harmed", 0) + int(not item["meets_slo"]),
+                pressure[item["engine"]], item["finish_s"], item["engine"]))
+        elif self.policy == "round_robin":
             selected = self.round_robin.select(candidates)
         elif self.policy == "least_load":
             selected = min(candidates, key=lambda item: (item["queued"], item["engine"]))
@@ -435,7 +450,7 @@ def simulate(trace, profiles, policy, slo):
     """Replays a trace on engines that serve one request at a time, in measured lengths."""
     batched = sorted(engine for engine, profile in profiles.items() if "slots" in profile)
     if batched:
-        raise ValueError(f"simulate는 한 번에 한 요청만 처리하는 프로파일용입니다 (slots 있음): {batched}")
+        raise ValueError(f"simulate는 한 번에 한 요청만 처리하는 프로파일용입니다. simulate_serving을 쓰세요: {batched}")
     router = Router(profiles, policy, slo)
     available = {engine: 0.0 for engine in profiles}
     completions = []
@@ -461,6 +476,87 @@ def simulate(trace, profiles, policy, slo):
                      "tpot_s": point["tpot_s"], "completion_tokens": request.max_tokens,
                      "e2e_s": finish - request.arrival_s, "finish_s": finish})
     return rows
+
+
+def simulate_serving(trace, profiles, policy, slo, *, freeze_depth=0, calibrate=False):
+    """One queue in front of several batch-server engines, without any device.
+
+    A request leaves the queue when an engine it can use has room (``slots + freeze_depth``
+    requests, None for no limit), in arrival order. The engines follow the same BatchEngine
+    model the router predicts with, so this shows what a policy does under the model, not how
+    well the model matches a device. Returns the request rows, the energy above idle and busy
+    time of each engine, and the end time.
+    """
+    router = Router(profiles, policy, slo, calibrate=calibrate)
+    missing = sorted(set(profiles) - set(router.models))
+    if missing:
+        raise ValueError(f"슬롯 정보(slots)가 없는 프로파일: {missing}")
+    truth = {engine: [] for engine in profiles}
+    usage = {engine: {"incremental_j": 0.0 if router.models[engine].extra_w is not None else None, "busy_s": 0.0}
+             for engine in profiles}
+    limits = {engine: math.inf if freeze_depth is None else router.models[engine].slots + freeze_depth
+              for engine in profiles}
+    arrivals = collections.deque(sorted(trace, key=lambda request: request.arrival_s))
+    waiting, rows, clock = [], {}, 0.0
+    while arrivals or any(truth.values()) or waiting:
+        finishes = [min(router.models[engine].run(jobs, clock)["finish"].values())
+                    for engine, jobs in truth.items() if jobs]
+        target = min([arrivals[0].arrival_s] if arrivals else [math.inf], default=math.inf)
+        target = min([target, *finishes])
+        if not math.isfinite(target):
+            break  # only requests no engine can take are left
+        for engine, jobs in truth.items():
+            if not jobs:
+                continue
+            result = router.models[engine].run(jobs, clock, until=target)
+            truth[engine] = result["jobs"]
+            usage[engine]["busy_s"] += target - clock
+            if result["energy_j"] is not None:
+                usage[engine]["incremental_j"] += result["energy_j"]
+            for request_id, moment in result["first"].items():
+                rows[request_id]["first_token_s"] = moment
+                router.observe(engine, request_id, moment)
+            for request_id, moment in result["finish"].items():
+                row = rows[request_id]
+                row["finish_s"] = moment
+                router.complete(engine, request_id, moment, observed={
+                    "ttft_s": row["first_token_s"] - row["dispatch_s"] + router.models[engine].overhead_s,
+                    "service_s": moment - row["dispatch_s"] + router.models[engine].overhead_s})
+        clock = max(clock, target)
+        while arrivals and arrivals[0].arrival_s <= clock + EPSILON:
+            request = arrivals.popleft()
+            waiting.append(request)
+            rows[request.request_id] = {**asdict(request), "prompt": None, "status": "queued"}
+        for request in list(waiting):
+            free = {engine for engine in profiles if len(truth[engine]) < limits[engine]}
+            if not free:
+                break
+            engine, candidates, reason = router.select(request, clock, allowed=free)
+            row = rows[request.request_id]
+            if engine is None:
+                if not any(router.capable(request, name) for name in profiles):
+                    waiting.remove(request)
+                    row.update(status="rejected", error=reason, engine=None, candidates=[], reason=reason)
+                continue  # a later request may fit an engine this one cannot use
+            waiting.remove(request)
+            truth[engine].append({"id": request.request_id, "input": request.input_tokens,
+                                  "budget": request.max_tokens, "done": 0})
+            row.update(status="running", engine=engine, candidates=candidates, reason=reason, dispatch_s=clock)
+    for request in waiting:
+        rows[request.request_id].update(status="rejected", error="no_capable_profiled_engine", engine=None,
+                                        candidates=[], reason="no_capable_profiled_engine")
+    ordered = []
+    for request in trace:
+        row = rows[request.request_id]
+        if row["status"] == "running":
+            overhead = router.models[row["engine"]].overhead_s
+            first, finish = row.pop("first_token_s"), row["finish_s"]
+            row.update(status="ok", queue_s=row["dispatch_s"] - request.arrival_s,
+                       ttft_s=first - request.arrival_s + overhead,
+                       tpot_s=(finish - first) / (request.max_tokens - 1) if request.max_tokens > 1 else 0.0,
+                       completion_tokens=request.max_tokens, e2e_s=finish - request.arrival_s + overhead)
+        ordered.append(row)
+    return {"rows": ordered, "engines": usage, "end_s": clock, "calibration": router.calibration}
 
 
 def summarize(rows, observation_s, slo):
