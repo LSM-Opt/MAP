@@ -341,8 +341,40 @@ def match_engine_profile(profiles, engine):
     return max(candidates, key=lambda p: p.get("measured_at", ""), default=None)
 
 
+def fit_decode(grid, concurrency):
+    """Decode step model ``base_s[k] + per_context_token_s * tokens held by the k running sequences``.
+
+    The slope comes from the concurrency-1 grid (TPOT against the mean context of each workload) and
+    each level's base from its measured step time, so the model is exact at the measured workload.
+    None without a concurrency measurement.
+    """
+    if not concurrency:
+        return None
+    points = []
+    for key, point in grid.items():
+        inputs, outputs = parse_workload(key)
+        points.append((inputs + outputs / 2, point["tpot_s"]))
+    slope = 0.0
+    if len({context for context, _ in points}) > 1:
+        mean_x = sum(x for x, _ in points) / len(points)
+        mean_y = sum(y for _, y in points) / len(points)
+        slope = max(0.0, sum((x - mean_x) * (y - mean_y) for x, y in points) / sum((x - mean_x) ** 2 for x, _ in points))
+    inputs, outputs = parse_workload(concurrency["workload"])
+    base = {}
+    for level, row in concurrency["levels"].items():
+        held = int(level) * (inputs + outputs / 2)
+        # A slope fitted on a few short workloads must not push a measured step below zero.
+        base[str(int(level))] = max(row["step_s"] - slope * held, 0.5 * row["step_s"])
+    return {"base_s": base, "per_context_token_s": slope}
+
+
 def to_router_profile(profile):
-    """Converts a cost profile into the profile format of hetero_scheduler.Router."""
+    """Converts a cost profile into the hetero_scheduler.Router profile format.
+
+    A profile of an engine with several slots also yields the batch-server fields (``slots``,
+    ``decode``, ``prefill``, ``power``; see hetero_scheduler.BatchEngine). Profiles without a
+    known slot count keep the single-slot format.
+    """
     performance = profile["performance"]
     grid = {}
     for key in performance["grid"]:
@@ -351,4 +383,31 @@ def to_router_profile(profile):
         joules = row["incremental_j_per_token"]
         grid[key] = {"ttft_s": row["ttft_s"], "tpot_s": row["tpot_s"], "service_s": row["e2e_s"],
                      "incremental_j": None if joules is None else joules * outputs}
-    return {"max_model_len": int(performance["max_model_len"]), "grid": grid, "ready": True}
+    result = {"max_model_len": int(performance["max_model_len"]), "grid": grid, "ready": True}
+    slots = performance.get("slots")
+    if slots is None:
+        requested = (profile.get("engine_args") or {}).get("max_num_seqs")
+        slots = requested if type(requested) is int and requested > 0 else None
+    if slots is None:
+        return result
+    result["slots"] = int(slots)
+    concurrency, prefill = performance.get("concurrency"), performance.get("prefill") or {}
+    decode = fit_decode(performance["grid"], concurrency)
+    if decode is not None:
+        result["decode"] = decode
+    overhead = prefill.get("overhead_s") or 0.0
+    by_input = {}
+    for key, point in performance["grid"].items():
+        by_input.setdefault(parse_workload(key)[0], []).append(point["ttft_s"])
+    result["prefill"] = {
+        "exclusive": bool(prefill.get("exclusive", False)), "overhead_s": overhead,
+        # The engine-side part of the measured TTFT. A floor keeps a noisy overhead from erasing it.
+        "points": [[tokens, max(sorted(values)[len(values) // 2] - overhead, 0.2 * sorted(values)[len(values) // 2])]
+                   for tokens, values in sorted(by_input.items())]}
+    power = profile["power"]
+    active = {level: row.get("active_w") for level, row in (concurrency or {}).get("levels", {}).items()}
+    if not active or any(value is None for value in active.values()):
+        active = {"1": power.get("active_w")}
+    if power.get("idle_w") is not None and all(value is not None for value in active.values()):
+        result["power"] = {"idle_w": power["idle_w"], "active_w": {str(int(level)): value for level, value in active.items()}}
+    return result
