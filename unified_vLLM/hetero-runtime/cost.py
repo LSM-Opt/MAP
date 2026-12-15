@@ -1,7 +1,7 @@
 """Execution cost profiles: measured speed, board power and accuracy of one model on one device.
 
 A *cost profile* is the measured record of one combination of model, device, compiled artifact and
-engine options. ``performance.grid`` holds one point per ``input:output`` token count, measured one
+engine options, written by ``unified_vllm profile``. ``performance.grid`` holds one point per ``input:output`` token count, measured one
 request at a time: time to first token, time per output token, request duration and the energy of
 the whole board. Idle-adjusted energy subtracts idle watts times the duration of the same request.
 
@@ -14,6 +14,7 @@ prompt being prefilled stops the running sequences).
 ``extrapolated``. The ranking describes one request at a time and leaves queueing to the router.
 """
 
+from datetime import datetime, timezone
 import json
 import math
 from pathlib import Path
@@ -22,12 +23,15 @@ from .errors import ConfigurationError
 
 OBJECTIVES = ("all", "latency", "energy", "balanced")
 SCHEMA_VERSION = 2  # version 1 was an unpublished draft without per-request energy
+# Engine environment variables that change measured performance. A profile records them and is
+# used only for an engine started with the same values.
+PERFORMANCE_ENV = ("OMP_NUM_THREADS", "VLLM_RBLN_SAMPLER")
 ACCURACY_SOURCES = ("reference", "artifact-validation", "unmeasured")
 
 
 def _invalid(message):
     return ConfigurationError(f"비용 프로파일: {message}", stage="cost",
-                              action="비용 프로파일 JSON의 형식을 확인하세요.")
+                              action="unified_vllm profile이 만든 JSON인지 확인하세요.")
 
 
 def _number(value, label, *, allow_none=False, minimum=0.0):
@@ -231,3 +235,23 @@ def evaluate(profiles, workload, *, objective="energy", slo=None, min_accuracy=N
     if candidate_ids is not None:
         result["selected_logical"] = [best["candidate_id"]]
     return result
+
+
+def launch_environment(env):
+    return {name: str(env[name]) for name in PERFORMANCE_ENV if name in (env or {})}
+
+
+def new_profile(model, device, engine_args, artifact, grid, power, max_model_len, *,
+                resolved_model=None, runtime_versions=None, performance=None, launch_env=None):
+    """Builds a profile from a measurement. ``performance`` adds measured fields beyond the grid;
+    ``launch_env`` is the engine environment the measurement ran with.
+    """
+    return validate_profile({
+        "schema_version": SCHEMA_VERSION, "model": model, "resolved_model": resolved_model,
+        "runtime_versions": runtime_versions or {}, "launch_env": launch_environment(launch_env),
+        "device": {"vendor": device.vendor, "name": device.name, "identifier": device.identifier, "index": device.index},
+        "artifact_id": None if artifact is None else artifact.get("artifact_id"),
+        "engine_args": engine_args, "measured_at": datetime.now(timezone.utc).isoformat(),
+        "concurrency": 1, "performance": {"grid": grid, "max_model_len": max_model_len, **(performance or {})},
+        "power": power, "accuracy": {"source": "unmeasured", "token_match_rate": None},
+    })

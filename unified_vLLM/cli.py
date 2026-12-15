@@ -14,14 +14,16 @@ from hetero_scheduler import RoundRobinSelector
 
 from hetero_runtime.config import AUTO, DEFAULT_CONFIG, LOCAL_CONFIG
 from hetero_runtime.conversion import compile_model, validate_artifact
-from hetero_runtime.conversion.registry import Registry
+from hetero_runtime.conversion.registry import Registry, write_json
 from hetero_runtime.conversion.spec import read_json
+from hetero_runtime.cost import parse_workload
 from hetero_runtime.devices import VENDORS, discover_devices
-from hetero_runtime.errors import UnifiedVLLMError
+from hetero_runtime.errors import ConfigurationError, UnifiedVLLMError
 from hetero_runtime.local_setup import run_setup
 from hetero_runtime.online import OnlineRuntime
 from hetero_runtime.plan import prepare_plan
 from hetero_runtime.processes import bind_listener
+from hetero_runtime.profiler import profile_engine
 from .server import create_app
 
 
@@ -80,6 +82,35 @@ def ask_python(vendor, candidates):
         print(f"1부터 {len(candidates)} 사이의 번호를 입력하세요.")
 
 
+def run_profile(args):
+    """Starts the engines of a plan, measures them one at a time and writes one JSON per engine."""
+    grid = [parse_workload(item) for item in args.grid.split(",") if item.strip()]
+    if not grid or args.repeats < 1 or not 0 <= args.idle_seconds < math.inf:
+        raise ConfigurationError("grid는 하나 이상, repeats는 1 이상, idle-seconds는 0 이상이어야 합니다.", stage="cost")
+    plan = prepare_plan(args.model, args.config, args.idx)
+    if plan.profile.pd_disaggregation:
+        raise ConfigurationError("PD 프로파일의 엔진은 단독으로 요청을 처리하지 않아 측정할 수 없습니다.", stage="cost",
+                                 action="장치마다 독립 엔진을 띄우는 프로파일이나 --idx auto를 사용하세요.")
+    output = Path(args.output)
+    output.mkdir(parents=True, exist_ok=True)
+    runtime = OnlineRuntime(plan, args.startup_timeout)
+    written = []
+    try:
+        runtime.start()
+        for engine in runtime.engines:
+            artifact = plan.profile.runtimes.get(engine.spec.device.vendor, {}).get("_artifact")
+            result = profile_engine(engine, plan.model, grid, repeats=args.repeats,
+                                    idle_seconds=args.idle_seconds, artifact=artifact)
+            device = engine.spec.device
+            path = output / (f"{plan.model}__{device.name}__{device.index}".replace("/", "--") + ".json")
+            write_json(path, result)
+            written.append(str(path))
+    finally:
+        runtime.close()
+    print(json.dumps({"profiles": written}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     if argv and argv[0] == "all-smi":
@@ -116,6 +147,15 @@ def main(argv=None):
     artifacts = commands.add_parser("artifacts", help="산출물 목록 또는 지정 ID의 manifest 출력 (무결성 검사 포함)")
     artifacts.add_argument("--registry", required=True)
     artifacts.add_argument("--id")
+    profile = commands.add_parser("profile", help="엔진을 띄워 장치별 비용 프로파일(TTFT·TPOT·보드 전력) 측정")
+    profile.add_argument("--model", required=True)
+    profile.add_argument("--config")
+    profile.add_argument("--idx", type=profile_index, default=AUTO)
+    profile.add_argument("--output", required=True, help="프로파일 JSON을 쓸 디렉터리")
+    profile.add_argument("--grid", default="128:128,512:128,128:512", help="입력:출력 토큰 수 목록 (쉼표 구분)")
+    profile.add_argument("--repeats", type=int, default=3)
+    profile.add_argument("--idle-seconds", type=float, default=10.0, help="유휴 전력을 재는 시간")
+    profile.add_argument("--startup-timeout", type=float, default=600)
     serve = commands.add_parser("serve", help="OpenAI 호환 서버 실행")
     serve.add_argument("--model", required=True)
     serve.add_argument("--config", help=f"기본: {LOCAL_CONFIG}이 있으면 그 파일, 없으면 {DEFAULT_CONFIG}")
@@ -150,6 +190,8 @@ def main(argv=None):
             result = store.load(args.id) if args.id else store.list()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "profile":
+            return run_profile(args)
         if args.command == "setup":
             if len(dict(args.python)) != len(args.python):
                 parser.error("--python에 같은 벤더를 두 번 줄 수 없습니다.")

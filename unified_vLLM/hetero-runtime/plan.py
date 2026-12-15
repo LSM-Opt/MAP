@@ -2,7 +2,7 @@
 execution.
 """
 
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import json
 import logging
 import os
@@ -45,6 +45,7 @@ class EngineSpec:
     env: dict
     role: str = "full"
     artifact_id: str | None = None
+    runtime_versions: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -320,7 +321,8 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None):
             env["CUDA_VISIBLE_DEVICES"] = ""
             env["VLLM_PLUGINS"] = "mblt,mblt_models"
         engines.append(EngineSpec(logical, device, python, actual_model, args, env,
-                                  artifact_id=runtime.get("_artifact", {}).get("artifact_id")))
+                                  artifact_id=runtime.get("_artifact", {}).get("artifact_id"),
+                                  runtime_versions=checked[key]))
 
     if profile.pd_disaggregation:
         if len({spec.model for spec in engines}) != 1 or len({spec.python for spec in engines}) != 1:
