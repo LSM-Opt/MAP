@@ -16,7 +16,7 @@ from hetero_runtime.config import AUTO, DEFAULT_CONFIG, LOCAL_CONFIG
 from hetero_runtime.conversion import compile_model, validate_artifact
 from hetero_runtime.conversion.registry import Registry, write_json
 from hetero_runtime.conversion.spec import read_json
-from hetero_runtime.cost import parse_workload
+from hetero_runtime.cost import OBJECTIVES, evaluate, load_profiles, parse_workload
 from hetero_runtime.devices import VENDORS, discover_devices
 from hetero_runtime.errors import ConfigurationError, UnifiedVLLMError
 from hetero_runtime.local_setup import run_setup
@@ -80,6 +80,57 @@ def ask_python(vendor, candidates):
         if answer.isdecimal() and 1 <= int(answer) <= len(candidates):
             return candidates[int(answer) - 1]
         print(f"1부터 {len(candidates)} 사이의 번호를 입력하세요.")
+
+
+def positive_number(value):
+    """A finite number above zero, for targets given on the command line."""
+    number = float(value)
+    if not 0 < number < math.inf:
+        raise argparse.ArgumentTypeError(f"양수여야 합니다: {value}")
+    return number
+
+
+def ratio(value):
+    number = float(value)
+    if not 0 <= number <= 1:
+        raise argparse.ArgumentTypeError(f"0~1 사이여야 합니다: {value}")
+    return number
+
+
+def add_objective_arguments(command, default_objective):
+    group = command.add_argument_group("비용 모델")
+    group.add_argument("--objective", choices=OBJECTIVES, default=default_objective,
+                       help="latency: 가장 빠른 장치, energy: 토큰당 에너지가 가장 적은 장치, balanced: 둘의 합, "
+                            f"all: 고르지 않고 모두 (기본: {default_objective})")
+    group.add_argument("--workload", default="128:128", help="대표 요청의 입력:출력 토큰 수")
+    group.add_argument("--slo-ttft-ms", type=positive_number, help="첫 토큰까지의 시간 목표")
+    group.add_argument("--slo-tpot-ms", type=positive_number, help="토큰 간 시간 목표")
+    group.add_argument("--min-accuracy", type=ratio, help="기준 모델과의 토큰 일치율 하한 (0~1). 측정값이 없는 장치도 제외")
+
+
+def objective_options(args):
+    """The options of cost.evaluate chosen on the command line."""
+    slo = {name: value / 1000 for name, value in (("ttft_s", args.slo_ttft_ms), ("tpot_s", args.slo_tpot_ms))
+           if value is not None}
+    return {"objective": args.objective, "workload": parse_workload(args.workload), "slo": slo,
+            "min_accuracy": args.min_accuracy}
+
+
+def run_cost(args):
+    """Ranks measured devices for one workload. Needs the profile files only, not the devices."""
+    profiles = load_profiles(args.profiles)
+    models = sorted({profile["model"] for profile in profiles})
+    if args.model:
+        profiles = [profile for profile in profiles if profile["model"] == args.model]
+        if not profiles:
+            raise ConfigurationError(f"이 모델의 프로파일이 없습니다: {args.model}", stage="cost", action=f"측정된 모델: {models}")
+    elif len(models) > 1:
+        raise ConfigurationError(f"여러 모델의 프로파일이 있습니다: {models}", stage="cost",
+                                 action="--model로 비교할 모델을 선택하세요.")
+    options = objective_options(args)
+    result = evaluate(profiles, options.pop("workload"), **options)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if result["selected"] else 1
 
 
 def run_profile(args):
@@ -181,6 +232,10 @@ def main(argv=None):
                          help="동시 실행 측정 수준. auto(기본): 엔진의 max_num_seqs까지(정해져 있지 않으면 측정 안 함), "
                               "off: 측정 안 함, N: 1~N")
     profile.add_argument("--concurrency-workload", default="128:512", help="동시 실행 측정에 쓰는 입력:출력 토큰 수")
+    cost = commands.add_parser("cost", help="측정한 비용 프로파일로 요청 길이·목표에 맞는 장치 순위 계산 (장치 불필요)")
+    cost.add_argument("--profiles", required=True, help="profile이 만든 JSON 파일 또는 디렉터리")
+    cost.add_argument("--model", help="여러 모델을 측정한 디렉터리에서 비교할 모델")
+    add_objective_arguments(cost, "energy")
     serve = commands.add_parser("serve", help="OpenAI 호환 서버 실행")
     serve.add_argument("--model", required=True)
     serve.add_argument("--config", help=f"기본: {LOCAL_CONFIG}이 있으면 그 파일, 없으면 {DEFAULT_CONFIG}")
@@ -215,6 +270,8 @@ def main(argv=None):
             result = store.load(args.id) if args.id else store.list()
             print(json.dumps(result, ensure_ascii=False, indent=2))
             return 0
+        if args.command == "cost":
+            return run_cost(args)
         if args.command == "profile":
             return run_profile(args)
         if args.command == "setup":
