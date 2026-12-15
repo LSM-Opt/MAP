@@ -47,9 +47,10 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 - **HTTP 게이트웨이:** completion, chat completion, 모델 목록, health, status, 엔진별 metrics 엔드포인트를 제공합니다. completion 응답의 `x-unified-vllm-devices`에 선택된 장치가 들어갑니다.
 - **오프라인 텍스트 생성:** `LLM.generate()`와 기능을 줄인 `SamplingParams` 클래스를 제공합니다. Python 리스트로 준 프롬프트는 순서대로 처리하고 입력 순서대로 돌려줍니다.
 - **모델 변환:** `compile`, `validate-artifact`, `artifacts` 명령으로 NPU용 모델을 변환·컴파일·검증·등록하고, 보드 검증을 통과한 등록 산출물만 서빙합니다. [모델 변환 안내](docs/conversion.ko.md)를 보세요.
+- **비용 모델:** `profile`로 장치별 속도와 보드 에너지를 측정하고 `cost`로 비교합니다. `plan`과 `serve`에 `--objective`를 지정하면 목표에 맞는 장치만 띄울 수 있습니다. [비용 모델과 스케줄링 안내](docs/cost-and-scheduling.ko.md)를 보세요.
 - **NVIDIA 프리필/디코드(P/D):** vLLM의 `NixlConnector`를 쓰는 GPU 두 장짜리 프로파일을 명시적으로 지정할 때만 지원합니다. 자동 선택은 P/D를 켜지 않습니다.
 
-일반 서빙에서는 라운드로빈으로 각 요청을 엔진 하나에 보냅니다. 시뮬레이터의 `least_load`, `earliest_finish`, `slo_energy` 정책은 CLI나 `LLM` 추론 경로에 연결되어 있지 않습니다.
+일반 서빙에서는 라운드로빈으로 각 요청을 엔진 하나에 보냅니다. `least_load`, `earliest_finish`, `slo_energy`, `live_load` 정책은 [오프라인 시뮬레이터](docs/cost-and-scheduling.ko.md#요청-배정-시뮬레이션)에서만 동작하며, CLI나 `LLM` 추론 경로에는 연결되어 있지 않습니다.
 
 ## 요구 사항
 
@@ -177,6 +178,8 @@ unified_vllm serve --model Qwen/Qwen3-0.6B --idx 4
 
 선택 옵션으로 `--config PATH`, `--startup-timeout SECONDS`(기본 `300`, 엔진별), `--request-timeout SECONDS`(기본 `600`, HTTP 클라이언트 timeout 설정)가 있습니다. `--request-timeout`은 스트리밍 요청이나 여러 단계로 이뤄진 P/D 요청 전체에 대한 하나의 마감 시간이 아닙니다.
 
+`serve`는 기본적으로 쓸 수 있는 장치를 모두 띄웁니다. 측정한 프로파일과 `--objective`를 지정하면 요청에 가장 알맞은 장치만 띄웁니다. `unified_vllm plan`은 엔진을 띄우지 않고 구성을 보여 줍니다. [비용 모델과 스케줄링 안내](docs/cost-and-scheduling.ko.md)를 보세요.
+
 게이트웨이는 선택된 엔진이 모두 기동을 마친 뒤에 요청을 받습니다. 운영 중 completion 요청에는 선택된 엔진이 모두 준비되어 있어야 하며, 자동 재시작이나 다른 엔진으로의 재시도, 장치를 줄인 대체 서빙은 없습니다.
 
 다른 터미널에서:
@@ -226,7 +229,7 @@ with LLM("Qwen/Qwen3-0.6B") as llm:
         print(output.metrics)
 ```
 
-`LLM`은 `config`, `idx`(기본 `"auto"`), `engine_options`, `startup_timeout`, `request_timeout`을 받습니다. `engine_options`는 선택된 모든 엔진에 적용되며, 모델, 병렬화 설정, KV 전송 설정처럼 프로파일이 관리하는 옵션은 덮어쓸 수 없습니다. 자식 프로세스를 정리하려면 context manager를 쓰거나 `close()`를 호출하세요.
+`LLM`은 `config`, `idx`(기본 `"auto"`), `engine_options`, `startup_timeout`, `request_timeout`, `selection`을 받습니다. `selection`을 지정하면 [비용 모델](docs/cost-and-scheduling.ko.md#3-고른-장치로-서빙하기)이 고른 장치만 띄웁니다. `engine_options`는 선택된 모든 엔진에 적용되며, 모델, 병렬화 설정, KV 전송 설정처럼 프로파일이 관리하는 옵션은 덮어쓸 수 없습니다. 자식 프로세스를 정리하려면 context manager를 쓰거나 `close()`를 호출하세요.
 
 `generate()`는 문자열 하나나 문자열 리스트를 받습니다. `SamplingParams` 객체와 생성 키워드 인자 중 하나만 넘기세요. 지원하는 샘플링 필드는 `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, `ignore_eos`입니다. vLLM의 클래스가 아니라 이 프로젝트의 `SamplingParams`를 쓰세요.
 
@@ -291,11 +294,12 @@ MAP/
 │   ├── meta_demo.yaml, meta_artifact.example.yaml
 │   └── conversion_*.json     # 빌드·검증 예시
 ├── docs/
-│   └── conversion.md, conversion.ko.md
+│   ├── conversion.md, conversion.ko.md
+│   └── cost-and-scheduling.md, cost-and-scheduling.ko.md
 ├── tests/                    # 단위 테스트. 가속기 불필요
 ├── tools/
 │   ├── all-smi-npu/          # all-smi NPU 패치, build.sh, LICENSE.all-smi
-│   └── make_ca22_mlp_spec.py
+│   └── make_ca22_mlp_spec.py, make_ca22_reference.py
 └── unified_vLLM/
     ├── __init__.py, __main__.py
     ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
@@ -303,6 +307,7 @@ MAP/
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py
     │   ├── online.py, offline.py, processes.py
+    │   ├── cost.py, profiler.py  # 비용 모델과 측정
     │   ├── worker.py, vllm_cli.py, errors.py, __init__.py, requirements.txt
     │   └── conversion/       # 모델 변환, 컴파일, 검증, 산출물 저장소
     └── hetero-scheduler/     # hetero_scheduler로 설치

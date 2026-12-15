@@ -14,6 +14,7 @@ Unified-vLLM can prepare a model for an NPU before serving it: convert → compi
 - [3. Compile a whole model for CA22](#3-compile-a-whole-model-for-ca22)
 - [4. Validate it on the board](#4-validate-it-on-the-board)
 - [5. Serve the artifact](#5-serve-the-artifact)
+- [Apply conversion passes to a whole model](#apply-conversion-passes-to-a-whole-model)
 - [Python API](#python-api)
 - [Adding a conversion pass](#adding-a-conversion-pass)
 - [Limits](#limits)
@@ -34,7 +35,7 @@ Two conversion passes are registered for the gated MLP of Llama, Qwen2 and Qwen3
 - `decompose-silu` replaces `silu(x)` with `x * sigmoid(x)`.
 - `fuse-gate-up` merges the gate and up projections into one matrix multiplication.
 
-`rbln-optimum` compiles the original model. It does not apply these passes yet.
+`rbln-optimum` compiles the original model unless you give it a [reference profile](#apply-conversion-passes-to-a-whole-model), which is needed for passes and for batch sizes above one.
 
 ## How a build runs
 
@@ -43,7 +44,7 @@ A build is described by a JSON specification; examples are in [configs/](../conf
 Results go to the directory given by `--registry`:
 
 - `artifacts/<ID>/` holds the files and `manifest.json`. The ID is the SHA-256 of the specification, versions and file hashes, so a changed file is detected when the artifact is used.
-- `jobs/<job>/` holds the request, the response and `worker.log`. When a numerical check fails, `validation.json` is kept here and nothing is registered.
+- `jobs/<job>/` holds the request, the response and `worker.log`. When a numerical check fails, its report (`validation.json` or `rewrite-evidence.json`) is kept here and nothing is registered.
 
 ## 1. Convert on the CPU
 
@@ -105,7 +106,7 @@ unified_vllm compile \
   --python /absolute/path/to/rbln-env/bin/python
 ```
 
-The supported shape is float32, batch size 1 and one board. A branch such as `main` is resolved to its commit when the build starts, and the commit is recorded. The artifact is registered as `unverified`.
+Without a reference profile the supported shape is float32, batch size 1 and one board. A branch such as `main` is resolved to its commit when the build starts, and the commit is recorded. The artifact is registered as `unverified`.
 
 ## 4. Validate it on the board
 
@@ -121,7 +122,7 @@ This loads the original model on the CPU and the compiled model on the board, so
 
 | `criterion` | Passes when | Use |
 | --- | --- | --- |
-| `exact` (default) | Generated tokens are identical and first-step scores are within `atol`/`rtol` | Strict check; a 16-bit board normally does not meet it |
+| `exact` (default) | Generated tokens are identical and first-step scores are within `atol`/`rtol` | Strict check for batch size 1; a 16-bit board normally does not meet it |
 | `hardware-delta` | On the CPU's own token prefix, every logit is within `max_abs_error` and at least `min_top1_agreement` of the positions agree on the top token | Accept a stated difference from the CPU |
 
 `hardware-delta` has no default limits. The values in the example file are a starting point for a trial, not an accuracy target; choose them for your model and task. The measured difference is stored in the manifest with the limits.
@@ -149,6 +150,51 @@ unified_vllm serve --model Qwen/Qwen3-0.6B --config configs/meta_artifact.local.
 ```
 
 Profile `7` is one CA22. Before starting an engine, the runtime checks the file hashes, the validation result, the compiled shape, the board and the SDK versions. A failed check is an error, also with `--idx auto`: the model is not moved to another device. A model may be listed under `models` or `artifacts`, not both. `models` keeps working without these checks.
+
+## Apply conversion passes to a whole model
+
+To see what a conversion changes, build the original and the converted model with the same compiler settings and compare them on one board. A *reference profile* records those settings. Create it once, with the Python that has Optimum-RBLN; this compiles the original model and needs no board:
+
+```bash
+python tools/make_ca22_reference.py \
+  --model Qwen/Qwen3-0.6B --revision 40-CHARACTER-COMMIT \
+  --batch-size 4 --max-seq-len 8192 --out /absolute/path/to/reference
+```
+
+Then write one specification with `"passes": []` and one with the passes, and run `unified_vllm compile` for each. `model`, `revision`, `batch_size` and `max_seq_len` must match the profile:
+
+```json
+{
+  "schema_version": 1,
+  "kind": "llm",
+  "backend": "rbln-optimum",
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "40-CHARACTER-COMMIT",
+  "target": "CA22",
+  "dtype": "float32",
+  "shapes": {"batch_size": 4, "max_seq_len": 8192},
+  "passes": ["fuse-gate-up", "decompose-silu"],
+  "options": {"reference_profile": "/absolute/path/to/reference"}
+}
+```
+
+Each build checks the model on the CPU before compiling and confirms that the compiler traced every MLP for prefill and decode. `conversion_evidence` in the manifest shows the result.
+
+Validate the original build against the CPU, then the converted build against the original:
+
+```bash
+# Original build against the CPU model
+unified_vllm validate-artifact --id ORIGINAL_ID --registry ./artifacts \
+  --python /absolute/path/to/rbln-env/bin/python --validation configs/conversion_validation_hardware.json
+
+# Converted build against the original build, on the same board
+unified_vllm validate-artifact --id CONVERTED_ID --baseline-id ORIGINAL_ID --registry ./artifacts \
+  --python /absolute/path/to/rbln-env/bin/python --validation configs/conversion_validation_baseline.json
+```
+
+The second command compares greedy tokens and raw logits. It passes when the tokens are identical and the logits are within `atol`/`rtol`, so a difference comes from the passes and not from the board's precision. The result is stored as `baseline_validation`, next to the CPU comparison. A converted build that passes may be served if its original build passed the CPU comparison.
+
+Validation runs the decoder for the compiled batch size. The smaller decoders that vLLM uses when fewer requests are active are listed under `programs_not_exercised`.
 
 ## Python API
 
@@ -185,6 +231,6 @@ A pass must keep the mathematical function and raise an error for graphs it cann
 ## Limits
 
 - The converted `torch-hf` model and the MLP programs are for checking a conversion. They cannot be served.
-- Whole-model compilation supports CA22 only, with batch size 1 and one board. Whole-model compilation for Mobilint is not implemented; use an already converted model with `models`.
+- Whole-model compilation supports CA22 only, with one board per model. Whole-model compilation for Mobilint is not implemented; use an already converted model with `models`.
 - The passes rewrite PyTorch graphs. They do not translate CUDA or Triton kernels.
 - The validation covers the given prompts. It does not certify model accuracy, speed or behavior under concurrent requests.

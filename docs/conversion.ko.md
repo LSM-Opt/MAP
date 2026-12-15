@@ -14,6 +14,7 @@ Unified-vLLM은 서빙 전에 모델을 NPU용으로 준비할 수 있습니다.
 - [3. CA22용으로 전체 모델 컴파일하기](#3-ca22용으로-전체-모델-컴파일하기)
 - [4. 보드에서 검증하기](#4-보드에서-검증하기)
 - [5. 산출물 서빙하기](#5-산출물-서빙하기)
+- [전체 모델에 변환 규칙 적용하기](#전체-모델에-변환-규칙-적용하기)
 - [Python API](#python-api)
 - [변환 규칙 추가하기](#변환-규칙-추가하기)
 - [제한 사항](#제한-사항)
@@ -34,7 +35,7 @@ Llama, Qwen2, Qwen3 계열의 gated MLP에 쓰는 변환 규칙은 두 가지입
 - `decompose-silu`: `silu(x)`를 `x * sigmoid(x)`로 바꿉니다.
 - `fuse-gate-up`: gate와 up projection을 행렬 곱 하나로 합칩니다.
 
-`rbln-optimum`은 원본 모델을 컴파일합니다. 아직 이 규칙들을 적용하지 않습니다.
+`rbln-optimum`은 기본적으로 원본 모델을 컴파일합니다. 변환 규칙을 적용하거나 배치 크기를 1보다 크게 하려면 [참조 프로파일](#전체-모델에-변환-규칙-적용하기)이 필요합니다.
 
 ## 빌드 실행 방식
 
@@ -43,7 +44,7 @@ Llama, Qwen2, Qwen3 계열의 gated MLP에 쓰는 변환 규칙은 두 가지입
 결과는 `--registry`로 지정한 디렉터리에 저장됩니다.
 
 - `artifacts/<ID>/`: 산출물 파일과 `manifest.json`. ID는 사양, 버전, 파일 해시로 만든 SHA-256입니다. 그래서 파일이 바뀌면 산출물을 사용할 때 발견됩니다.
-- `jobs/<작업>/`: 요청, 응답, `worker.log`. 수치 검사에 실패하면 `validation.json`을 여기에 남기고, 산출물은 등록하지 않습니다.
+- `jobs/<작업>/`: 요청, 응답, `worker.log`. 수치 검사에 실패하면 보고서(`validation.json` 또는 `rewrite-evidence.json`)를 여기에 남기고, 산출물은 등록하지 않습니다.
 
 ## 1. CPU에서 변환하기
 
@@ -105,7 +106,7 @@ unified_vllm compile \
   --python /absolute/path/to/rbln-env/bin/python
 ```
 
-지원하는 형태는 float32, 배치 크기 1, 보드 한 장입니다. `main` 같은 브랜치는 빌드를 시작할 때 실제 커밋으로 바꿔 기록합니다. 산출물은 `unverified` 상태로 등록됩니다.
+참조 프로파일이 없을 때 지원하는 형태는 float32, 배치 크기 1, 보드 한 장입니다. `main` 같은 브랜치는 빌드를 시작할 때 실제 커밋으로 바꿔 기록합니다. 산출물은 `unverified` 상태로 등록됩니다.
 
 ## 4. 보드에서 검증하기
 
@@ -121,7 +122,7 @@ unified_vllm validate-artifact \
 
 | `criterion` | 통과 조건 | 용도 |
 | --- | --- | --- |
-| `exact`(기본값) | 생성 토큰이 모두 같고 첫 단계 점수가 `atol`/`rtol` 안에 있음 | 엄격한 검사. 16비트 보드는 보통 통과하지 못함 |
+| `exact`(기본값) | 생성 토큰이 모두 같고 첫 단계 점수가 `atol`/`rtol` 안에 있음 | 배치 크기 1용 엄격한 검사. 16비트 보드는 보통 통과하지 못함 |
 | `hardware-delta` | CPU가 생성한 토큰을 그대로 따라가며 비교해, 모든 logit 차이가 `max_abs_error` 이내이고 1순위 토큰이 같은 위치의 비율이 `min_top1_agreement` 이상 | CPU와의 차이를 정해진 범위에서 허용 |
 
 `hardware-delta`의 한도에는 기본값이 없습니다. 예시 파일의 값은 시험용 시작값이며 정확도 목표가 아닙니다. 모델과 작업에 맞게 정하세요. 측정한 차이는 한도와 함께 manifest에 기록됩니다.
@@ -149,6 +150,51 @@ unified_vllm serve --model Qwen/Qwen3-0.6B --config configs/meta_artifact.local.
 ```
 
 프로파일 `7`은 CA22 한 장입니다. 엔진을 띄우기 전에 파일 해시, 검증 결과, 컴파일 형상, 보드, SDK 버전을 확인합니다. 하나라도 맞지 않으면 오류로 끝나며, `--idx auto`에서도 다른 장치로 바꿔 실행하지 않습니다. 한 모델은 `models`와 `artifacts` 중 한 곳에만 적을 수 있습니다. `models`는 이 확인 없이 기존처럼 동작합니다.
+
+## 전체 모델에 변환 규칙 적용하기
+
+변환으로 무엇이 달라지는지 보려면 원본과 변환본을 같은 컴파일 설정으로 만들어 한 보드에서 비교해야 합니다. 이 설정을 기록한 것이 *참조 프로파일*입니다. Optimum-RBLN이 설치된 Python으로 한 번만 만들면 됩니다. 이때 원본 모델을 컴파일하며 보드는 필요 없습니다.
+
+```bash
+python tools/make_ca22_reference.py \
+  --model Qwen/Qwen3-0.6B --revision 40-CHARACTER-COMMIT \
+  --batch-size 4 --max-seq-len 8192 --out /absolute/path/to/reference
+```
+
+그다음 `"passes": []`인 사양과 변환 규칙을 적은 사양을 하나씩 만들어 각각 `unified_vllm compile`을 실행합니다. `model`, `revision`, `batch_size`, `max_seq_len`은 참조 프로파일과 같아야 합니다.
+
+```json
+{
+  "schema_version": 1,
+  "kind": "llm",
+  "backend": "rbln-optimum",
+  "model": "Qwen/Qwen3-0.6B",
+  "revision": "40-CHARACTER-COMMIT",
+  "target": "CA22",
+  "dtype": "float32",
+  "shapes": {"batch_size": 4, "max_seq_len": 8192},
+  "passes": ["fuse-gate-up", "decompose-silu"],
+  "options": {"reference_profile": "/absolute/path/to/reference"}
+}
+```
+
+빌드할 때마다 컴파일 전에 CPU에서 모델을 검사하고, 컴파일러가 모든 MLP를 프리필과 디코드 형상으로 처리했는지 확인합니다. 결과는 manifest의 `conversion_evidence`에서 볼 수 있습니다.
+
+원본 빌드는 CPU와 비교하고, 변환 빌드는 원본 빌드와 비교합니다.
+
+```bash
+# 원본 빌드를 CPU 모델과 비교
+unified_vllm validate-artifact --id ORIGINAL_ID --registry ./artifacts \
+  --python /absolute/path/to/rbln-env/bin/python --validation configs/conversion_validation_hardware.json
+
+# 변환 빌드를 같은 보드에서 원본 빌드와 비교
+unified_vllm validate-artifact --id CONVERTED_ID --baseline-id ORIGINAL_ID --registry ./artifacts \
+  --python /absolute/path/to/rbln-env/bin/python --validation configs/conversion_validation_baseline.json
+```
+
+두 번째 명령은 greedy 토큰과 logit을 비교합니다. 토큰이 모두 같고 logit 차이가 `atol`/`rtol` 안에 있으면 통과합니다. 같은 보드끼리 비교하므로, 차이가 나면 보드의 정밀도가 아니라 변환 규칙 때문입니다. 결과는 CPU 비교 결과와 별도로 `baseline_validation`에 저장됩니다. 이 비교를 통과한 변환 빌드는 원본 빌드가 CPU 비교를 통과했을 때 서빙할 수 있습니다.
+
+검증은 컴파일된 배치 크기의 디코더를 실행합니다. 진행 중인 요청이 적을 때 vLLM이 쓰는 더 작은 디코더는 검증하지 않으며, `programs_not_exercised`에 표시합니다.
 
 ## Python API
 
@@ -185,6 +231,6 @@ def my_pass(graph_module, torch):
 ## 제한 사항
 
 - `torch-hf`로 변환한 모델과 MLP 프로그램은 변환을 확인하는 용도이며 서빙할 수 없습니다.
-- 전체 모델 컴파일은 CA22만 지원하고, 배치 크기 1과 보드 한 장으로 제한됩니다. Mobilint용 전체 모델 컴파일은 구현되어 있지 않으므로, 이미 변환된 모델을 `models`에 지정하세요.
+- 전체 모델 컴파일은 CA22만 지원하고, 모델마다 보드 한 장을 씁니다. Mobilint용 전체 모델 컴파일은 구현되어 있지 않으므로, 이미 변환된 모델을 `models`에 지정하세요.
 - 변환 규칙은 PyTorch 그래프를 바꿉니다. CUDA나 Triton 커널을 번역하지 않습니다.
 - 검증은 지정한 프롬프트만 확인합니다. 모델 정확도, 속도, 동시 요청 동작을 보증하지 않습니다.

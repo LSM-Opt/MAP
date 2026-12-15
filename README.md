@@ -47,9 +47,10 @@ The package version in the source is **0.1.0**. The implementation provides a su
 - **HTTP gateway:** Exposes completion, chat completion, model listing, health, status, and per-engine metrics endpoints. Completion responses include the selected devices in `x-unified-vllm-devices`.
 - **Offline text generation:** Provides `LLM.generate()` and a limited `SamplingParams` class. Prompts in a Python list are processed sequentially and returned in input order.
 - **Model conversion:** Rewrites, compiles, validates, and registers models for NPUs with `compile`, `validate-artifact`, and `artifacts`, and serves only registered builds that passed validation on a board. See the [model conversion guide](docs/conversion.md).
+- **Cost model:** Measures speed and board energy per device with `profile`, compares devices with `cost`, and can start only the device that fits an objective with `plan` and `serve --objective`. See the [cost model and scheduling guide](docs/cost-and-scheduling.md).
 - **NVIDIA prefill/decode (P/D):** Supports an explicit two-GPU profile using vLLM's `NixlConnector`. Automatic selection never enables P/D.
 
-In ordinary serving, each request goes to one engine using round-robin selection. The simulator's `least_load`, `earliest_finish`, and `slo_energy` policies are not connected to the CLI or `LLM` inference paths.
+In ordinary serving, each request goes to one engine using round-robin selection. The `least_load`, `earliest_finish`, `slo_energy`, and `live_load` policies work in the [offline simulator](docs/cost-and-scheduling.md#simulate-request-routing) only; they are not connected to the CLI or `LLM` inference paths.
 
 ## Requirements
 
@@ -177,6 +178,8 @@ The bundled profiles are: `0` A100; `1` H100; `2` RTX 5090; `3` MLA100; `4` H100
 
 Optional serving flags include `--config PATH`, `--startup-timeout SECONDS` (default `300`, per engine), and `--request-timeout SECONDS` (default `600`, HTTP client timeout configuration). The latter is not a single wall-clock deadline for an entire streaming or multi-stage P/D request.
 
+By default `serve` starts every usable device. Use `--objective` with measured profiles to start only the best one for your requests; `unified_vllm plan` shows the configuration without starting an engine. See the [cost model and scheduling guide](docs/cost-and-scheduling.md).
+
 All selected engines must finish startup before the gateway serves requests. During operation, completion requests require all selected engines to be ready; there is no automatic restart, retry on another engine, or reduced-device fallback.
 
 In another terminal:
@@ -226,7 +229,7 @@ with LLM("Qwen/Qwen3-0.6B") as llm:
         print(output.metrics)
 ```
 
-`LLM` accepts `config`, `idx` (default `"auto"`), `engine_options`, `startup_timeout`, and `request_timeout`. `engine_options` applies to every selected engine and cannot override profile-managed options such as the model, parallelism settings, or KV transfer configuration. Use the context manager or call `close()` to release child processes.
+`LLM` accepts `config`, `idx` (default `"auto"`), `engine_options`, `startup_timeout`, `request_timeout`, and `selection`. `selection` starts only the device chosen by the [cost model](docs/cost-and-scheduling.md#3-serve-on-the-chosen-device). `engine_options` applies to every selected engine and cannot override profile-managed options such as the model, parallelism settings, or KV transfer configuration. Use the context manager or call `close()` to release child processes.
 
 `generate()` accepts a string or list of strings. Supply either a `SamplingParams` object or generation keyword arguments, not both. Supported sampling fields are `max_tokens`, `temperature`, `top_p`, `seed`, `stop`, and `ignore_eos`; use this project's `SamplingParams`, not vLLM's class.
 
@@ -291,11 +294,12 @@ MAP/
 │   ├── meta_demo.yaml, meta_artifact.example.yaml
 │   └── conversion_*.json     # Build and validation examples
 ├── docs/
-│   └── conversion.md, conversion.ko.md
+│   ├── conversion.md, conversion.ko.md
+│   └── cost-and-scheduling.md, cost-and-scheduling.ko.md
 ├── tests/                    # Unit tests; no accelerator needed
 ├── tools/
 │   ├── all-smi-npu/          # all-smi NPU patch, build.sh, LICENSE.all-smi
-│   └── make_ca22_mlp_spec.py
+│   └── make_ca22_mlp_spec.py, make_ca22_reference.py
 └── unified_vLLM/
     ├── __init__.py, __main__.py
     ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
@@ -303,6 +307,7 @@ MAP/
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py
     │   ├── online.py, offline.py, processes.py
+    │   ├── cost.py, profiler.py  # Cost model and measurement
     │   ├── worker.py, vllm_cli.py, errors.py, __init__.py, requirements.txt
     │   └── conversion/       # Model conversion, compilation, validation, registry
     └── hetero-scheduler/     # Installed as hetero_scheduler
