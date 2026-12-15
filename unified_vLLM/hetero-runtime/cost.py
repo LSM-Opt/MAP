@@ -8,6 +8,10 @@ the whole board. Idle-adjusted energy subtracts idle watts times the duration of
 An engine that runs several sequences at once may also carry ``performance.concurrency`` (decode
 step time and board power with 1..slots running sequences) and ``performance.prefill`` (whether a
 prompt being prefilled stops the running sequences).
+
+``evaluate`` turns profiles into a ranked choice for a workload and a service-level objective
+(SLO). A measured workload uses its own point; any other length uses the nearest one and is marked
+``extrapolated``. The ranking describes one request at a time and leaves queueing to the router.
 """
 
 import json
@@ -16,6 +20,7 @@ from pathlib import Path
 
 from .errors import ConfigurationError
 
+OBJECTIVES = ("all", "latency", "energy", "balanced")
 SCHEMA_VERSION = 2  # version 1 was an unpublished draft without per-request energy
 ACCURACY_SOURCES = ("reference", "artifact-validation", "unmeasured")
 
@@ -115,3 +120,114 @@ def load_profiles(path):
     if not profiles:
         raise _invalid(f"프로파일이 없습니다: {path}")
     return profiles
+
+
+def _point(profile, inputs, outputs):
+    """Exact grid point, else the nearest measured point on a log scale (marked extrapolated)."""
+    grid = profile["performance"]["grid"]
+    key = workload_key(inputs, outputs)
+    if key in grid:
+        return grid[key], False
+    def distance(item):
+        i, o = parse_workload(item)
+        return abs(math.log(i / inputs)) + abs(math.log(o / outputs))
+    return grid[min(grid, key=distance)], True
+
+
+def estimate(profile, inputs, outputs):
+    """Expected time and board energy of one request, with nothing else running on the engine."""
+    point, extrapolated = _point(profile, inputs, outputs)
+    e2e = point.get("e2e_s") if not extrapolated else None
+    if e2e is None:
+        e2e = point["ttft_s"] + point["tpot_s"] * max(outputs - 1, 0)
+    energy, incremental = point.get("energy_j"), point.get("incremental_energy_j")
+    if extrapolated:
+        # The nearest point gives the power, the estimated duration the time.
+        active, idle = point.get("active_w"), profile["power"].get("idle_w")
+        energy = None if active is None else active * e2e
+        incremental = None if active is None or idle is None else max(active - idle, 0.0) * e2e
+    accuracy = profile["accuracy"]
+    rate = accuracy.get("token_match_rate") if accuracy["source"] != "unmeasured" else None
+    return {"ttft_s": point["ttft_s"], "tpot_s": point["tpot_s"], "e2e_s": e2e,
+            "j_per_token": None if energy is None else energy / outputs,
+            "incremental_j_per_token": None if incremental is None else incremental / outputs,
+            "accuracy": rate, "accuracy_source": accuracy["source"], "extrapolated": extrapolated,
+            "fits": inputs + outputs <= profile["performance"]["max_model_len"]}
+
+
+def device_key(profile):
+    device = profile["device"]
+    return f"{device['name']}({device['identifier']})"
+
+
+def evaluate(profiles, workload, *, objective="energy", slo=None, min_accuracy=None, weights=None, candidate_ids=None):
+    """Ranks profiles for one workload. Returns rows and the selected device keys.
+
+    latency : smallest e2e among SLO-meeting candidates.
+    energy  : smallest incremental J/token among SLO-meeting candidates (falls back to total J/token
+              when idle power is unknown, and to latency when no candidate meets the SLO).
+    balanced: smallest weighted sum of e2e and J/token relative to the best candidate, plus accuracy
+              loss. Energy and accuracy count only when every candidate has that measurement.
+    all     : no selection; every capable candidate is kept.
+
+    ``candidate_ids`` names the candidates when two of them could share a device key; the chosen
+    one is then also returned in ``selected_logical``.
+    """
+    if objective not in OBJECTIVES:
+        raise ConfigurationError(f"objective는 {OBJECTIVES} 중 하나입니다.", stage="cost")
+    inputs, outputs = workload
+    slo = slo or {}
+    rows = []
+    for index, profile in enumerate(profiles):
+        row = {"device": device_key(profile), "vendor": profile["device"]["vendor"],
+               "artifact_id": profile.get("artifact_id"), **estimate(profile, inputs, outputs)}
+        if candidate_ids is not None:
+            row["candidate_id"] = candidate_ids[index]
+        reasons = []
+        if not row["fits"]:
+            reasons.append("max_model_len 초과")
+        if min_accuracy is not None and (row["accuracy"] is None or row["accuracy"] < min_accuracy):
+            reasons.append(f"정확도 {row['accuracy']} < {min_accuracy}")
+        row["excluded"] = reasons
+        row["meets_slo"] = (row["ttft_s"] <= slo.get("ttft_s", math.inf) and row["tpot_s"] <= slo.get("tpot_s", math.inf))
+        rows.append(row)
+    capable = [row for row in rows if not row["excluded"]]
+    if not capable:
+        return {"objective": objective, "workload": workload_key(*workload), "slo": slo,
+                "rows": rows, "selected": [], "reason": "no_capable_device"}
+    if objective == "all":
+        return {"objective": objective, "workload": workload_key(*workload), "slo": slo,
+                "rows": rows, "selected": [row["device"] for row in capable], "reason": "all_capable"}
+    eligible = [row for row in capable if row["meets_slo"]]
+    reason = "selected"
+    if not eligible:
+        eligible, reason, objective_used = capable, "no_slo_match_fallback_latency", "latency"
+    else:
+        objective_used = objective
+    if objective_used == "latency":
+        best = min(eligible, key=lambda row: row["e2e_s"])
+    elif objective_used == "energy":
+        metric = "incremental_j_per_token" if all(row["incremental_j_per_token"] is not None for row in eligible) else "j_per_token"
+        measured = [row for row in eligible if row[metric] is not None]
+        if not measured:
+            best, reason = min(eligible, key=lambda row: row["e2e_s"]), "no_power_data_fallback_latency"
+        else:
+            best = min(measured, key=lambda row: (row[metric], row["e2e_s"]))
+    else:
+        weights = {"latency": 1.0, "energy": 1.0, "accuracy": 1.0, **(weights or {})}
+        fastest = min(row["e2e_s"] for row in eligible)
+        energies = [row["j_per_token"] for row in eligible]
+        cheapest = None if None in energies else min(energies)
+        compare_accuracy = all(row["accuracy"] is not None for row in eligible)
+        for row in eligible:
+            row["score"] = weights["latency"] * (row["e2e_s"] / fastest if fastest else 1.0)
+            if cheapest:
+                row["score"] += weights["energy"] * row["j_per_token"] / cheapest
+            if compare_accuracy:
+                row["score"] += weights["accuracy"] * (1.0 - row["accuracy"])
+        best = min(eligible, key=lambda row: row["score"])
+    result = {"objective": objective, "workload": workload_key(*workload), "slo": slo,
+              "rows": rows, "selected": [best["device"]], "reason": reason}
+    if candidate_ids is not None:
+        result["selected_logical"] = [best["candidate_id"]]
+    return result

@@ -110,5 +110,82 @@ class ProfileFormatTests(unittest.TestCase):
                 cost.load_profiles(root / "missing.json")
 
 
+class CostEstimateTests(unittest.TestCase):
+    def test_a_measured_workload_uses_its_own_point(self):
+        row = cost.estimate(GPU, 128, 128)
+        duration = 0.02 + 0.005 * 127
+        self.assertAlmostEqual(row["e2e_s"], duration)
+        self.assertAlmostEqual(row["j_per_token"], 250 * duration / 128)
+        self.assertAlmostEqual(row["incremental_j_per_token"], 200 * duration / 128)
+        self.assertFalse(row["extrapolated"])
+
+    def test_other_lengths_use_the_nearest_point_and_say_so(self):
+        profile = deepcopy(GPU)
+        profile["performance"]["grid"]["2048:128"] = grid_point(0.5, 0.006, 50, 300)
+        near = cost.estimate(profile, 100, 64)
+        self.assertTrue(near["extrapolated"])
+        self.assertAlmostEqual(near["e2e_s"], 0.02 + 0.005 * 63)
+        self.assertAlmostEqual(near["j_per_token"], 250 * near["e2e_s"] / 64)
+        self.assertEqual(cost.estimate(profile, 1900, 128)["ttft_s"], 0.5)
+        self.assertFalse(cost.estimate(profile, 4000, 128)["fits"])
+
+    def test_energy_is_unknown_without_a_power_measurement(self):
+        profile = deepcopy(GPU)
+        profile["performance"]["grid"]["128:128"] = {"ttft_s": 0.02, "tpot_s": 0.005}
+        for lengths in ((128, 128), (64, 64)):
+            row = cost.estimate(profile, *lengths)
+            self.assertIsNone(row["j_per_token"])
+            self.assertIsNone(row["incremental_j_per_token"])
+
+
+class DeviceRankingTests(unittest.TestCase):
+    def choose(self, profiles=(GPU, NPU), **options):
+        return cost.evaluate(list(profiles), (128, 128), **options)
+
+    def test_the_slo_decides_whether_the_low_energy_device_is_eligible(self):
+        self.assertEqual(self.choose(objective="energy", slo={"tpot_s": 0.05})["selected"], [cost.device_key(NPU)])
+        self.assertEqual(self.choose(objective="energy", slo={"tpot_s": 0.01})["selected"], [cost.device_key(GPU)])
+        self.assertEqual(self.choose(objective="latency")["selected"], [cost.device_key(GPU)])
+
+    def test_no_slo_match_falls_back_to_latency_and_says_so(self):
+        result = self.choose(objective="energy", slo={"ttft_s": 0.001})
+        self.assertEqual((result["selected"], result["reason"]), ([cost.device_key(GPU)], "no_slo_match_fallback_latency"))
+
+    def test_energy_without_power_data_falls_back_to_latency(self):
+        profiles = [deepcopy(GPU), deepcopy(NPU)]
+        for profile in profiles:
+            profile["performance"]["grid"]["128:128"].update(energy_j=None, incremental_energy_j=None)
+        result = self.choose(profiles, objective="energy")
+        self.assertEqual((result["selected"], result["reason"]), ([cost.device_key(GPU)], "no_power_data_fallback_latency"))
+
+    def test_an_accuracy_floor_excludes_low_and_unmeasured_accuracy(self):
+        exact = make_profile(gpu(), ttft=0.02, tpot=0.005, idle=50, active=250,
+                             accuracy={"source": "reference", "token_match_rate": 1.0})
+        lossy = make_profile(npu(), ttft=0.1, tpot=0.02, idle=30, active=50,
+                             accuracy={"source": "artifact-validation", "token_match_rate": 0.5})
+        for other in (lossy, NPU):
+            result = self.choose((exact, other), objective="energy", min_accuracy=0.9)
+            self.assertEqual(result["selected"], [cost.device_key(exact)])
+            self.assertTrue(result["rows"][1]["excluded"])
+        self.assertEqual(self.choose((lossy,), objective="energy", min_accuracy=0.9)["reason"], "no_capable_device")
+
+    def test_balanced_ignores_a_measurement_that_one_candidate_lacks(self):
+        self.assertEqual(self.choose(objective="balanced", weights={"latency": 0})["selected"], [cost.device_key(NPU)])
+        self.assertEqual(self.choose(objective="balanced", weights={"energy": 0})["selected"], [cost.device_key(GPU)])
+        unknown = deepcopy(NPU)
+        unknown["performance"]["grid"]["128:128"].update(energy_j=None, incremental_energy_j=None)
+        result = self.choose((GPU, unknown), objective="balanced")
+        self.assertEqual(result["selected"], [cost.device_key(GPU)])  # unknown energy must not look cheap
+        self.assertAlmostEqual(result["rows"][0]["score"], 1.0)
+
+    def test_all_keeps_every_device_that_fits(self):
+        short = deepcopy(NPU)
+        short["performance"]["max_model_len"] = 200
+        self.assertEqual(len(self.choose(objective="all")["selected"]), 2)
+        self.assertEqual(self.choose((GPU, short), objective="all")["selected"], [cost.device_key(GPU)])
+        with self.assertRaises(ConfigurationError):
+            self.choose(objective="cheapest")
+
+
 if __name__ == "__main__":
     unittest.main()
