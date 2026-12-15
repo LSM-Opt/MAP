@@ -1,7 +1,7 @@
 """Device capacity filter, profile-based policies, engine models and a discrete-event simulation.
 
-Two engine models exist. The router and ``simulate`` use the single-slot one: an engine serves one
-request at a time. ``BatchEngine`` models an engine that runs several sequences at once: at most
+Two engine models share the policies. Without ``slots`` in its profile an engine serves one request
+at a time. ``BatchEngine`` models an engine that runs several sequences at once: at most
 ``slots`` sequences run, a new sequence is prefilled first and (``prefill.exclusive``) stops every
 running sequence meanwhile, and a decode step gets slower with the number of running sequences
 and with the tokens they hold. All numbers come from the profile, so a device that behaves
@@ -238,22 +238,76 @@ class BatchEngine:
 class Router:
     """Assigns each request to one engine from measured profiles. A missing target has no limit.
 
-    A request whose length was not measured is refused, or with ``snap_to_grid`` uses the nearest
-    measured length.
+    A profile with ``slots`` describes an engine that serves several requests at once; its queue and
+    speed are predicted with BatchEngine from the requests it already has. Such an engine takes any
+    length up to its limit. Other engines serve one request at a time and take measured lengths
+    only, or with ``snap_to_grid`` the nearest one.
+
+    Report the first token with ``observe`` and the end with ``complete``. With ``calibrate`` the
+    ratio of observed to predicted times corrects later predictions of the same engine.
     """
 
-    def __init__(self, profiles, policy, slo, *, snap_to_grid=False):
+    def __init__(self, profiles, policy, slo, *, snap_to_grid=False, calibrate=False):
         if policy not in POLICIES:
             raise ValueError(f"알 수 없는 정책: {policy}")
         self.profiles = profiles
         self.policy = policy
         self.slo = slo
         self.snap_to_grid = snap_to_grid
+        self.calibrate = calibrate
         self.pending = {engine: [] for engine in profiles}
         self.round_robin = RoundRobinSelector()
+        # Batch-server engines keep their running jobs here instead of in ``pending``.
+        self.models = {engine: BatchEngine(profile) for engine, profile in profiles.items() if "slots" in profile}
+        self.jobs = {engine: [] for engine in self.models}
+        self.clock = {engine: None for engine in self.models}
+        # Observed / predicted ratios per engine, updated when a request completes.
+        self.calibration = {engine: {"samples": 0, "ttft_ratio": 1.0, "service_ratio": 1.0,
+                                     "ttft_abs_error_s": 0.0, "service_abs_error_s": 0.0}
+                            for engine in self.models}
 
-    def complete(self, engine, request_id):
-        self.pending[engine] = [job for job in self.pending[engine] if job[0] != request_id]
+    def outstanding(self, engine):
+        return len(self.jobs[engine]) if engine in self.models else len(self.pending[engine])
+
+    def _state(self, engine, now):
+        """Brings the tracked jobs of a batch engine forward to ``now``."""
+        last = self.clock[engine]
+        if last is not None and now > last and self.jobs[engine]:
+            self.jobs[engine] = self.models[engine].run(self.jobs[engine], last, until=now, hold=True)["jobs"]
+        self.clock[engine] = now if last is None else max(last, now)
+        return self.jobs[engine]
+
+    def observe(self, engine, request_id, now):
+        """The first token of a request was seen at ``now`` (batch-server engines only)."""
+        if engine not in self.models:
+            return
+        for job in self._state(engine, now):
+            if job["id"] == request_id and not job.get("observed"):
+                # The observation replaces whatever progress the model had assumed so far.
+                job.update(done=1, part=0.0, prefill_left=0.0, first_token_at=now, observed=True)
+
+    def complete(self, engine, request_id, now=None, observed=None):
+        """Removes a finished or cancelled request. ``observed`` ({"ttft_s", "service_s"}, measured
+        from dispatch) updates the calibration of the engine.
+        """
+        if engine not in self.models:
+            self.pending[engine] = [job for job in self.pending[engine] if job[0] != request_id]
+            return
+        if now is not None:
+            self._state(engine, now)
+        done = [job for job in self.jobs[engine] if job["id"] == request_id]
+        self.jobs[engine] = [job for job in self.jobs[engine] if job["id"] != request_id]
+        if done and observed:
+            record, predicted = self.calibration[engine], done[0]["predicted"]
+            record["samples"] += 1
+            weight = max(0.2, 1 / record["samples"])  # plain mean for the first five, then EWMA
+            for key in ("ttft", "service"):
+                seen, expected = observed.get(f"{key}_s"), predicted[f"{key}_s"]
+                if seen is None or expected <= 0:
+                    continue
+                # The ratio belongs to the model itself, not to a prediction that was already corrected.
+                record[f"{key}_ratio"] += weight * (seen / predicted[f"model_{key}_s"] - record[f"{key}_ratio"])
+                record[f"{key}_abs_error_s"] += weight * (abs(seen - expected) - record[f"{key}_abs_error_s"])
 
     def _slo(self, request):
         slo = request.slo if request.slo is not None else self.slo
@@ -269,16 +323,58 @@ class Router:
         key = f"{request.input_tokens}:{request.max_tokens}"
         if key in profile["grid"]:
             return key
-        return nearest_grid_key(profile["grid"], request.input_tokens, request.max_tokens) if self.snap_to_grid else None
+        if self.snap_to_grid or engine in self.models:
+            return nearest_grid_key(profile["grid"], request.input_tokens, request.max_tokens)
+        return None
+
+    @staticmethod
+    def _violations(model, jobs, result):
+        """IDs of the tracked jobs predicted to miss their own targets."""
+        missed = set()
+        for job in jobs:
+            slo, first = job["slo"], job.get("first_token_at")
+            if first is None:
+                first = result["first"].get(job["id"])
+                if first is not None and first - job["arrival"] + model.overhead_s > slo["ttft_s"]:
+                    missed.add(job["id"])
+            end = result["finish"].get(job["id"])
+            if first is not None and end is not None and job["budget"] > 1 \
+                    and (end - first) / (job["budget"] - 1) > slo["tpot_s"]:
+                missed.add(job["id"])
+        return missed
+
+    def _batch_candidate(self, engine, request, now):
+        model, jobs = self.models[engine], self._state(engine, now)
+        slo = self._slo(request)
+        job = {"id": request.request_id, "input": request.input_tokens, "budget": request.max_tokens,
+               "done": 0, "slo": slo, "arrival": min(request.arrival_s, now), "dispatched": now}
+        before, after = model.run(jobs, now), model.run(jobs + [job], now)
+        first, end = after["first"][job["id"]], after["finish"][job["id"]]
+        ratios = self.calibration[engine] if self.calibrate else {"ttft_ratio": 1.0, "service_ratio": 1.0}
+        waited = max(0.0, now - request.arrival_s)
+        model_first, model_service = first - now + model.overhead_s, end - now + model.overhead_s
+        to_first, service = model_first * ratios["ttft_ratio"], model_service * ratios["service_ratio"]
+        tpot = (end - first) * ratios["service_ratio"] / (request.max_tokens - 1) if request.max_tokens > 1 else 0.0
+        energy = None if after["energy_j"] is None else after["energy_j"] - before["energy_j"]
+        harmed = self._violations(model, jobs, after) - self._violations(model, jobs, before)
+        return {"engine": engine, "queued": len(jobs), "wait_s": max(0.0, first - now - model.prefill_s(request.input_tokens)),
+                "ttft_s": waited + to_first, "tpot_s": tpot, "finish_s": now + service, "service_s": service,
+                "estimated_incremental_j": energy,
+                "meets_slo": waited + to_first <= slo["ttft_s"] and tpot <= slo["tpot_s"],
+                "model": "batch", "slots": model.slots, "harmed": len(harmed),
+                "_job": {**job, "predicted": {"ttft_s": to_first, "service_s": service,
+                                              "model_ttft_s": model_first, "model_service_s": model_service}}}
 
     def candidates(self, request, now, allowed=None):
-        slo = self._slo(request)
         candidates = []
         for engine, profile in self.profiles.items():
             if allowed is not None and engine not in allowed:
                 continue
             key = self.capable(request, engine)
             if key is None:
+                continue
+            if engine in self.models:
+                candidates.append(self._batch_candidate(engine, request, now))
                 continue
             point = profile["grid"][key]
             jobs = self.pending[engine]
@@ -291,6 +387,7 @@ class Router:
                 # The nearest point gives the pace and the power, the request its own output length.
                 measured, duration = duration, point["ttft_s"] + point["tpot_s"] * max(request.max_tokens - 1, 0)
                 energy = None if energy is None or measured <= 0 else energy * duration / measured
+            slo = self._slo(request)
             meets_slo = ttft <= slo["ttft_s"] and point["tpot_s"] <= slo["tpot_s"]
             candidates.append({"engine": engine, "queued": len(jobs), "wait_s": wait,
                                "ttft_s": ttft, "tpot_s": point["tpot_s"],
@@ -312,20 +409,33 @@ class Router:
         elif self.policy == "earliest_finish":
             selected = min(candidates, key=lambda item: (item["finish_s"], item["engine"]))
         else:
-            eligible = [item for item in candidates if item["meets_slo"]]
+            # A batch engine also has to keep the requests it already runs within their targets.
+            eligible = [item for item in candidates if item["meets_slo"] and not item.get("harmed")]
             fallback = not eligible
-            measured = [item for item in eligible if item["estimated_incremental_j"] is not None]
-            if measured:
-                selected = min(measured, key=lambda item: (item["estimated_incremental_j"], item["finish_s"]))
-            elif eligible:
-                selected = min(eligible, key=lambda item: (item["finish_s"], item["engine"]))
+            if eligible:
+                measured = [item for item in eligible if item["estimated_incremental_j"] is not None]
+                if measured:
+                    selected = min(measured, key=lambda item: (item["estimated_incremental_j"], item["finish_s"]))
+                else:
+                    selected = min(eligible, key=lambda item: (item["finish_s"], item["engine"]))
             else:
-                selected = min(candidates, key=lambda item: (item["finish_s"], item["engine"]))
-        self.pending[selected["engine"]].append((request.request_id, selected["finish_s"], selected["service_s"]))
+                selected = min(candidates, key=lambda item: (
+                    item.get("harmed", 0) + (0 if item["meets_slo"] else 1), item["finish_s"], item["engine"]))
+        chosen = selected.get("_job")
+        for item in candidates:
+            item.pop("_job", None)
+        if chosen is not None:
+            self.jobs[selected["engine"]].append(chosen)
+        else:
+            self.pending[selected["engine"]].append((request.request_id, selected["finish_s"], selected["service_s"]))
         return selected["engine"], candidates, "no_predicted_slo_match" if fallback else "selected"
 
 
 def simulate(trace, profiles, policy, slo):
+    """Replays a trace on engines that serve one request at a time, in measured lengths."""
+    batched = sorted(engine for engine, profile in profiles.items() if "slots" in profile)
+    if batched:
+        raise ValueError(f"simulate는 한 번에 한 요청만 처리하는 프로파일용입니다 (slots 있음): {batched}")
     router = Router(profiles, policy, slo)
     available = {engine: 0.0 for engine in profiles}
     completions = []

@@ -253,5 +253,115 @@ class BatchEngineTests(unittest.TestCase):
             BatchEngine({"slots": 0, "grid": batch_profile()["grid"]})
 
 
+def request(name, inputs=100, outputs=101, arrival=0.0, slo=None):
+    return Request(name, arrival, inputs, outputs, [], "test", slo)
+
+
+class BatchRouterTests(unittest.TestCase):
+    """Two equal boards with four slots each."""
+
+    def router(self, policy, slo=None, **options):
+        return Router({"NPU0": batch_profile(), "NPU1": batch_profile()}, policy, slo or {}, **options)
+
+    def test_a_free_slot_is_not_mistaken_for_a_queue(self):
+        """A long request occupies one slot only, so a short one starts at once next to it and ends
+        earlier than on the board that already runs three short ones.
+        """
+        router = self.router("earliest_finish")
+        router.select(request("long", 100, 5000), 0.0, allowed={"NPU0"})
+        for index in range(3):
+            router.select(request(f"short{index}"), 0.0, allowed={"NPU1"})
+        engine, candidates, _ = router.select(request("new", arrival=0.1), 0.1)
+        self.assertEqual(engine, "NPU0")
+        by_engine = {item["engine"]: item for item in candidates}
+        self.assertEqual((by_engine["NPU0"]["queued"], by_engine["NPU1"]["queued"]), (1, 3))
+        self.assertAlmostEqual(by_engine["NPU0"]["wait_s"], 0.0)
+        self.assertAlmostEqual(by_engine["NPU0"]["ttft_s"], 0.02 + 0.01)
+        self.assertAlmostEqual(by_engine["NPU0"]["tpot_s"], 0.012)
+
+    def test_least_load_counts_requests_in_flight(self):
+        router = self.router("least_load")
+        self.assertEqual([router.select(request(name), 0.0)[0] for name in "ab"], ["NPU0", "NPU1"])
+        router.complete("NPU0", "a", 0.5)
+        self.assertEqual(router.select(request("c"), 0.5)[0], "NPU0")
+        self.assertEqual((router.outstanding("NPU0"), router.outstanding("NPU1")), (1, 1))
+
+    def test_the_energy_policy_fills_one_board_until_a_target_would_be_missed(self):
+        # A step takes 12 ms with two streams and 20 ms with three, so 15 ms allow two on a board.
+        router = self.router("slo_energy", {"ttft_s": 0.5, "tpot_s": 0.015})
+        self.assertEqual([router.select(request(name, outputs=1001), 0.0)[0] for name in "abcd"], ["NPU0", "NPU0", "NPU1", "NPU1"])
+        _, candidates, reason = router.select(request("e", outputs=1001), 0.0)
+        self.assertEqual(reason, "no_predicted_slo_match")
+        self.assertTrue(all(item["harmed"] or not item["meets_slo"] for item in candidates))
+        # Without that limit a full board is cheaper than waking the second one, if steps stay short.
+        quick = batch_profile(decode={"base_s": {"1": 0.010, "2": 0.012, "4": 0.015}})
+        relaxed = Router({"NPU0": quick, "NPU1": quick}, "slo_energy", {"ttft_s": 2.0})
+        self.assertEqual([relaxed.select(request(name, outputs=1001), 0.0)[0] for name in "abcd"], ["NPU0"] * 4)
+
+    def test_the_energy_policy_keeps_a_long_prompt_away_from_a_stream_it_would_break(self):
+        router = self.router("slo_energy")
+        router.select(request("chat", slo={"tpot_s": 0.011}), 0.0)
+        engine, candidates, reason = router.select(request("document", 4000, 10), 0.05)
+        self.assertEqual((engine, reason), ("NPU1", "selected"))
+        self.assertEqual({item["engine"]: item["harmed"] for item in candidates}, {"NPU0": 1, "NPU1": 0})
+
+    def test_any_length_up_to_the_engine_limit_is_accepted(self):
+        router = self.router("earliest_finish")
+        self.assertIsNotNone(router.select(request("fits", 8000, 192), 0.0)[0])
+        self.assertIsNone(router.select(request("too long", 8000, 193), 0.0)[0])
+
+    def test_an_observed_first_token_replaces_the_prediction(self):
+        router = self.router("earliest_finish")
+        router.select(request("a"), 0.0, allowed={"NPU0"})
+        router.observe("NPU0", "a", 0.5)  # predicted after 0.02 s
+        job = router.jobs["NPU0"][0]
+        self.assertEqual((job["done"], job["first_token_at"]), (1, 0.5))
+        router.observe("NPU0", "a", 0.9)  # only the first report counts
+        self.assertEqual(router.jobs["NPU0"][0]["first_token_at"], 0.5)
+        router.complete("NPU0", "unknown", 1.0)  # an unknown ID is ignored
+        self.assertEqual(router.outstanding("NPU0"), 1)
+
+    def test_frequent_reports_do_not_stop_the_tracked_progress(self):
+        router = self.router("earliest_finish")
+        router.select(request("a"), 0.0, allowed={"NPU0"})
+        for step in range(1, 251):
+            router.observe("NPU0", "another", step * 0.002)  # five reports during each decode step
+        self.assertEqual(router.jobs["NPU0"][0]["done"], 1 + 48)  # 0.48 s of decoding at 10 ms
+
+    def completed(self, router, name, now, factor):
+        """Runs one request alone that takes ``factor`` times as long as the model says."""
+        _, candidates, _ = router.select(request(name, arrival=now), now, allowed={"NPU0"})
+        ttft, service = 0.02 + 0.01, 0.02 + 100 * 0.010 + 0.01
+        router.complete("NPU0", name, now + factor * service, observed={"ttft_s": factor * ttft, "service_s": factor * service})
+        return candidates[0]["service_s"] / service
+
+    def test_calibration_learns_the_ratio_of_the_model_and_keeps_it(self):
+        router = self.router("earliest_finish", calibrate=True)
+        scales = [self.completed(router, str(index), 10.0 * index, 2.0) for index in range(30)]
+        self.assertAlmostEqual(scales[0], 1.0)
+        for scale in scales[1:]:
+            self.assertAlmostEqual(scale, 2.0)
+        record = router.calibration["NPU0"]
+        self.assertEqual(record["samples"], 30)
+        self.assertAlmostEqual(record["ttft_ratio"], 2.0)
+        self.assertLess(record["service_abs_error_s"], 0.01)  # the corrected predictions are right
+
+    def test_without_calibration_predictions_stay_the_same(self):
+        router = self.router("earliest_finish")
+        self.assertEqual([round(self.completed(router, str(index), 10.0 * index, 2.0), 6) for index in range(3)], [1.0] * 3)
+        self.assertAlmostEqual(router.calibration["NPU0"]["service_ratio"], 2.0)  # still recorded
+
+    def test_time_spent_waiting_before_the_choice_counts_toward_ttft(self):
+        _, candidates, reason = self.router("slo_energy", {"ttft_s": 0.5}).select(request("late"), 0.6)
+        self.assertEqual(reason, "no_predicted_slo_match")
+        self.assertAlmostEqual(candidates[0]["ttft_s"], 0.6 + 0.03)
+
+    def test_candidate_rows_are_plain_data_and_the_simple_simulator_refuses_batch_profiles(self):
+        _, candidates, _ = self.router("slo_energy").select(request("a"), 0.0)
+        self.assertTrue(all("_job" not in item and item["slots"] == 4 for item in candidates))
+        with self.assertRaises(ValueError):
+            simulate([request("a")], {"NPU0": batch_profile()}, "round_robin", {})
+
+
 if __name__ == "__main__":
     unittest.main()
