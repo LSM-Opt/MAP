@@ -1,6 +1,9 @@
 """Optimum whole-model AOT export and explicit, measured device validation.
 
 This module imports no accelerator SDK until called inside the isolated worker.
+
+A build with ``options.reference_profile`` exports the original model or a pass-rewritten one
+from a recorded compile profile (profiled_build), so that both can be compared on one board.
 API references: docs.rbln.ai/v0.10.1/software/optimum/model_api/main_class/auto_class.html
 and docs.rbln.ai/v0.10.2/software/optimum/model_api/transformers/common/common.html.
 """
@@ -88,10 +91,20 @@ def _check_spec(spec: dict) -> None:
     _positive_int(shapes["max_seq_len"], "max_seq_len")
     options = spec.get("options", {})
     passes = spec.get("passes", [])
-    if passes != []:
-        raise ValueError("The whole-model backend does not apply conversion passes yet")
+    if passes != [] or (isinstance(options, dict) and "reference_profile" in options):
+        # Profiled build: the original (no pass) and every rule variant come from one compile profile.
+        if not isinstance(options, dict) or set(options) != {"reference_profile"}:
+            raise ValueError("A build with passes or a reference profile requires options.reference_profile only")
+        if not isinstance(options["reference_profile"], str) or not Path(options["reference_profile"]).is_absolute():
+            raise ValueError("reference_profile must be the absolute path to the reference model directory")
+        from .passes import PASSES as registered
+        if not isinstance(passes, list) or len(set(passes)) != len(passes) or set(passes) - registered.keys():
+            raise ValueError(f"passes must be distinct registered passes: {sorted(registered)}")
+        if not re.fullmatch(r"[0-9a-f]{40}", spec["revision"]):
+            raise ValueError("A profiled build needs the 40-character commit of its reference profile as revision")
+        return
     if shapes["batch_size"] != 1:
-        raise ValueError("The whole-model backend supports batch_size=1")
+        raise ValueError("Without a reference profile the whole-model backend supports batch_size=1")
     allowed = {"tensor_parallel_size", "attn_impl", "kvcache_partition_len"}
     if not isinstance(options, dict) or set(options) - allowed:
         raise ValueError("Supported options: tensor_parallel_size, attn_impl, kvcache_partition_len")
@@ -124,6 +137,85 @@ def _compiled_files(model_dir: Path) -> list[str]:
     return [path.relative_to(model_dir).as_posix() for path in paths]
 
 
+def _match_reference(spec: dict, plan: dict, config: dict) -> None:
+    """The build specification must describe the same model and shape as its reference profile."""
+    wanted = (plan.get("model"), plan.get("revision"), config.get("batch_size"), config.get("max_seq_len"))
+    actual = (spec["model"], spec["revision"], spec["shapes"]["batch_size"], spec["shapes"]["max_seq_len"])
+    if wanted != actual:
+        raise ValueError(f"The specification differs from its reference profile (model, revision, batch_size, "
+                         f"max_seq_len): {actual} != {wanted}")
+
+
+def describe_profiled_build(spec: dict, model_dir: Path) -> dict:
+    """Check an exported bundle against its reference profile and add the standard unverified build provenance."""
+    from . import profiled_build
+    from .registry import sha256_file, write_json
+    from .spec import read_json
+
+    _check_spec(spec)
+    if "reference_profile" not in spec.get("options", {}):
+        raise ValueError("Expected a build specification with a reference profile")
+    passes = spec.get("passes", [])
+    model_dir = Path(model_dir)
+    reference = Path(spec["options"]["reference_profile"]).resolve()
+    plan, config, build_versions = profiled_build.reference_profile(reference)
+    _match_reference(spec, plan, config)
+    built_plan = read_json(model_dir / "compile-plan.json")
+    if ({k: v for k, v in built_plan.items() if k != "output"} !=
+            {k: v for k, v in plan.items() if k != "output"} or
+            read_json(model_dir / "rbln_config.json") != config or
+            read_json(model_dir / "versions.json") != build_versions):
+        raise ValueError("Compiled plan, configuration or package versions differ from the reference profile")
+    evidence = read_json(model_dir / profiled_build.EVIDENCE_FILE)
+    expected = {"variant": "rewritten" if passes else "original", "reference_profile": str(reference), "model": spec["model"],
+                "revision": spec["revision"], "passes": passes,
+                "observed_projection": "gate_up_proj" if "fuse-gate-up" in passes else "gate_proj"}
+    if (evidence.get("compile_complete") is not True or evidence.get("rbln_config_equal_to_reference") is not True
+            or any(evidence.get(k) != v for k, v in expected.items())):
+        raise ValueError("Completed whole-model export evidence must match the requested model, revision, and passes")
+
+    # Every MLP of the model must have been traced by the vendor export, once in the prefill
+    # shape and once in the decode shape; with passes, every one must carry the rewritten graph.
+    calls = evidence["compile_time_calls_by_module_and_sequence_length"]
+    layers = [f"model.layers.{i}.mlp" for i in range(len(calls))]
+    hidden = model_dir / "config.json"
+    count = read_json(hidden).get("num_hidden_layers") if hidden.is_file() else None
+    shapes = ("1", str(config.get("prefill_chunk_size", 128)))
+    if (not layers or set(calls) != set(layers) or (count is not None and count != len(layers))
+            or any(type(calls[layer].get(length)) is not int or calls[layer][length] < 1
+                   for layer in layers for length in shapes)):
+        raise ValueError("Expected trace evidence for prefill and decode in every MLP of the model")
+    if passes:
+        recipe = evidence["rewrite"]
+        graph_digest = sha256_file(model_dir / "first-mlp-after.txt")
+        if (recipe["modules"] != layers or recipe["pass_counts"] != dict.fromkeys(passes, len(layers))
+                or recipe["graph_sha256"] != dict.fromkeys(layers, graph_digest)):
+            raise ValueError("Expected every requested pass in every MLP of the model")
+    elif "rewrite" in evidence:
+        raise ValueError("A build without passes must not contain rewritten modules")
+    cpu = evidence["cpu_last_position_logits"]
+    if (cpu["atol"] != 1e-4 or cpu["rtol"] != 1e-4 or
+            [case["prompt"] for case in cpu["cases"]] != profiled_build.PROMPTS or
+            any(case["allclose"] is not True or case["original_next_id"] != case["candidate_next_id"]
+                for case in cpu["cases"])):
+        raise ValueError("Whole-model CPU comparison evidence missing or failed")
+    programs = _compiled_files(model_dir)
+    if (set(programs) != set(profiled_build.program_names(config)) or
+            evidence["programs"] != {name: sha256_file(model_dir / name) for name in programs}):
+        raise ValueError("The compiled programs differ from the export evidence")
+
+    versions = installed_versions()
+    if any(versions.get(key) != value for key, value in build_versions.items()):
+        raise RuntimeError("Installed SDK differs from the recorded build")
+    provenance = {"schema_version": 1, "spec": spec, "resolved_revision": spec["revision"], "versions": versions}
+    write_json(model_dir / _SOURCE_FILE, provenance)
+    return {"entrypoint": "model", "versions": versions, "validation": {"status": "unverified", "scope": "none"},
+            "details": {"sdk_target": "RBLN-CA22", "compiled_programs": programs,
+                        "resolved_revision": spec["revision"], "runtime_created": False,
+                        "custom_passes_applied": passes, "conversion": "whole-model-optimum-aot",
+                        "rewrite_evidence": f"model/{profiled_build.EVIDENCE_FILE}"}}
+
+
 def compile_model(spec: dict, output_dir: Path) -> dict:
     """Compile a complete HF causal LM; never mark compilation as device validation."""
     _check_spec(spec)
@@ -131,6 +223,14 @@ def compile_model(spec: dict, output_dir: Path) -> dict:
     model_dir = output_dir / "model"
     if model_dir.exists():
         raise ValueError(f"Refusing to overwrite existing model output: {model_dir}")
+    if "reference_profile" in spec.get("options", {}):
+        from . import profiled_build
+        passes = spec.get("passes", [])
+        # Read the profile first: a mismatch should not cost a compilation of some minutes.
+        plan, config, _ = profiled_build.reference_profile(spec["options"]["reference_profile"])
+        _match_reference(spec, plan, config)
+        profiled_build.compile_full(spec["options"]["reference_profile"], model_dir, passes)
+        return describe_profiled_build(spec, model_dir)
     versions, torch, transformers, optimum = _capabilities()
 
     config = transformers.AutoConfig.from_pretrained(
@@ -252,6 +352,9 @@ def validate_model(spec: dict, artifact_dir: Path, request: dict) -> dict:
     """
     _check_spec(spec)
     settings = _validation_request(request)
+    if settings["criterion"] == "exact" and spec["shapes"]["batch_size"] != 1:
+        raise ValueError("criterion 'exact' runs single prompts and needs a batch_size=1 build; "
+                         "use criterion 'hardware-delta' for larger batches")
     versions, torch, transformers, optimum = _capabilities()
     model_dir = Path(artifact_dir) / "model"
     _compiled_files(model_dir)
@@ -386,6 +489,21 @@ def _step_errors(torch: Any, expected: list, actual: list) -> tuple[list, bool]:
     return errors, finite and len(expected) == len(actual)
 
 
+def _input_groups(prompts: list, size: int) -> list:
+    """Token rows per generation call. optimum-rbln's generate() only runs the decoder of the
+    compiled batch size (its block table always has that many rows), so a batch-N build is driven
+    with N prompts at a time, cut to one length; prompts repeat when there are fewer than N.
+    """
+    if size == 1:
+        return [[tokens] for tokens in prompts]
+    groups = []
+    for start in range(0, len(prompts), size):
+        rows = [prompts[(start + index) % len(prompts)] for index in range(size)]
+        shortest = min(len(tokens) for tokens in rows)
+        groups.append([tokens[:shortest] for tokens in rows])
+    return groups
+
+
 def _hardware_delta(spec: dict, settings: dict, versions: dict, torch: Any, transformers: Any, tokenizer: Any,
                     baseline: Any, candidate: Any, target: str, revision: str) -> dict:
     """How far the board is from the CPU model, position by position, under a declared limit.
@@ -395,13 +513,14 @@ def _hardware_delta(spec: dict, settings: dict, versions: dict, torch: Any, tran
     hide the rest. The board also generates freely, which gives the tokens a user would see.
     """
     generation = _raw_generation(transformers, tokenizer, settings["max_new_tokens"])
+    size = spec["shapes"]["batch_size"]
     prompts = [tokenizer(prompt, return_tensors="pt", padding=False, truncation=False)["input_ids"][0].tolist()
                for prompt in settings["prompts"]]
     if any(not 1 <= len(tokens) <= spec["shapes"]["max_seq_len"] - settings["max_new_tokens"] for tokens in prompts):
         raise ValueError("Validation prompt plus requested generation exceeds the compiled max_seq_len")
     cases, positions, matches, worst, free_matches = [], 0, 0, 0.0, 0
     with torch.inference_mode():
-        for rows in ([tokens] for tokens in prompts):
+        for rows in _input_groups(prompts, size):
             ids = torch.tensor(rows, dtype=torch.long)
             input_len = int(ids.shape[1])
             expected_ids, expected_logits = _generate(baseline, torch, generation, ids)
@@ -441,9 +560,10 @@ def _hardware_delta(spec: dict, settings: dict, versions: dict, torch: Any, tran
                       "within a declared absolute error, and a declared share of positions with the same top token",
         "criterion": "hardware-delta",
         "limits": {"max_abs_error": settings["max_abs_error"], "min_top1_agreement": settings["min_top1_agreement"]},
-        "hardware_delta": delta,
+        "hardware_delta": delta, "decoder_batches": [size],
         "atol": settings["atol"], "rtol": settings["rtol"], "max_new_tokens": settings["max_new_tokens"],
         "cases": cases,
-        "limitations": "Bounded batch-1 generation on the given prompts; the limits are the user's, not a general "
-                       "accuracy guarantee. Speed, other shapes and vLLM serving are not covered.",
+        "limitations": "Bounded generation on the given prompts with the decoder of the compiled batch size; the "
+                       "limits are the user's, not a general accuracy guarantee. Smaller decoder programs of a "
+                       "multi-batch build, speed, other shapes and vLLM serving are not covered.",
     }

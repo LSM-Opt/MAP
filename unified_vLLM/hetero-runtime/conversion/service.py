@@ -69,11 +69,14 @@ def compile_model(spec, *, registry, python=None, timeout=7200):
             result = run_worker("compile", request, python=python, directory=job, timeout=timeout)
         except ConversionError:
             # The payload is discarded; keep the numerical report that the error message refers to.
-            report = Path(temporary) / "validation.json"
-            if report.is_file():
-                shutil.copy(report, job / report.name)
+            for name in ("validation.json", "model.partial/rewrite-evidence.json"):
+                report = Path(temporary) / name
+                if report.is_file():
+                    shutil.copy(report, job / report.name)
             raise
         manifest = store.publish(Path(temporary), spec, result)
+    if "reference_profile" in spec["options"]:
+        manifest = store.record_conversion_evidence(manifest["artifact_id"])
     return {**manifest, "job_dir": str(job)}
 
 
@@ -97,7 +100,9 @@ def validate_artifact(artifact_id, *, registry, python=None, validation=None, ti
         raise ConversionError("validation은 객체여야 합니다.")
     from .vendor import _validation_request
     try:
-        _validation_request(validation or {})
+        settings = _validation_request(validation or {})
+        if settings["criterion"] == "exact" and manifest["spec"]["shapes"]["batch_size"] != 1:
+            raise ValueError("criterion 'exact'는 batch_size=1 산출물용입니다. 'hardware-delta'와 그 한도를 지정하세요.")
     except (ValueError, OverflowError) as exc:
         raise ConversionError(f"검증 설정 오류: {exc}") from exc
     job = store.root / "jobs" / uuid.uuid4().hex

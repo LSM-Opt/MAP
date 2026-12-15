@@ -25,10 +25,10 @@ BOARD = {"source": "driver-uuid", "vendor": "rebellions", "identifier": "uuid-0"
 VOCAB = 12
 
 
-def build_spec():
+def build_spec(batch=1):
     return {"schema_version": 1, "kind": "llm", "backend": "rbln-optimum", "model": MODEL, "revision": COMMIT,
-            "target": "CA22", "dtype": "float32", "shapes": {"batch_size": 1, "max_seq_len": 64},
-            "passes": [], "options": {}}
+            "target": "CA22", "dtype": "float32", "shapes": {"batch_size": batch, "max_seq_len": 64},
+            "passes": [], "options": {} if batch == 1 else {"reference_profile": "/profiles/reference"}}
 
 
 def write_model(directory, spec):
@@ -156,6 +156,25 @@ class HardwareDeltaTests(unittest.TestCase):
     def hardware_again(self, board, request):
         self.root = self.root / "again"
         return self.hardware(board, request)
+
+    def test_a_multi_batch_build_is_driven_at_its_compiled_batch(self):
+        spec = build_spec(batch=4)
+        write_model(self.root / "artifact", spec)
+        board = FakeModel(shift=0.02)
+        request = {"prompts": ["Hello", "Seoul"], "max_new_tokens": 5, "criterion": "hardware-delta",
+                   "max_abs_error": 0.5, "min_top1_agreement": 0.9}
+        with patch.object(vendor, "_capabilities", return_value=sdk(FakeModel(), {"artifact": board})):
+            report = vendor.validate_model(spec, self.root / "artifact", request)
+            with self.assertRaisesRegex(ValueError, "batch_size=1"):
+                vendor.validate_model(spec, self.root / "artifact", {"prompts": ["Hello"]})
+        self.assertEqual((report["status"], report["decoder_batches"]), ("passed", [4]))
+        self.assertEqual(report["hardware_delta"]["positions"], 20)  # one group of 4 rows x 5 tokens
+        self.assertEqual(len(report["cases"][0]["reference_token_ids"]), 4)
+
+    def test_prompts_are_grouped_to_the_batch_and_cut_to_one_length(self):
+        prompts = [[1, 2, 3], [4, 5], [6, 7, 8, 9]]
+        self.assertEqual(vendor._input_groups(prompts, 1), [[[1, 2, 3]], [[4, 5]], [[6, 7, 8, 9]]])
+        self.assertEqual(vendor._input_groups(prompts, 2), [[[1, 2], [4, 5]], [[6, 7, 8], [1, 2, 3]]])
 
     def test_limits_are_required_and_belong_to_the_criterion(self):
         for request in ({"criterion": "hardware-delta"}, {"criterion": "hardware-delta", "max_abs_error": 1.0},

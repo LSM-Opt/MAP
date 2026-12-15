@@ -173,6 +173,21 @@ class Registry:
         return [self.load(path.name) for path in sorted(parent.iterdir())
                 if path.is_dir() and re.fullmatch(r"[0-9a-f]{64}", path.name)] if parent.exists() else []
 
+    def record_conversion_evidence(self, artifact_id):
+        """Shows in the manifest which conversion rules reached the compiler input.
+
+        The summary is derived from the export evidence inside the content-addressed payload, so
+        it can be recomputed at any time and the artifact ID does not change. Builds without such
+        evidence (a plain vendor export) are left as they are.
+        """
+        from .profiled_build import evidence_summary
+        with self._edit_manifest(artifact_id) as manifest:
+            entrypoint = safe_path(self.artifact_path(artifact_id), manifest["entrypoint"])
+            summary = evidence_summary(entrypoint) if entrypoint.is_dir() else None
+            if summary is not None:
+                manifest["conversion_evidence"] = summary
+        return manifest
+
     def record_cost(self, artifact_id, profile):
         """Attach a measured cost profile (cost.py), one per board. The artifact ID is unchanged."""
         from ..cost import device_key, validate_profile

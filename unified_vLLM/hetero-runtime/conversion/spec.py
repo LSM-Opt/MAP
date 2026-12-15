@@ -68,14 +68,21 @@ def validate_spec(value):
             raise ConversionError("LLM shapes에는 batch_size, max_seq_len이 필요합니다.")
         for key, val in shape.items():
             positive_int(val, key)
-        if spec["passes"]:
-            raise ConversionError("전체 모델 경로는 아직 변환 규칙(passes)을 지원하지 않습니다.")
-        if shape["batch_size"] != 1:
-            raise ConversionError("전체 모델 경로는 batch_size=1을 지원합니다.")
-        if set(spec["options"]) - {"tensor_parallel_size", "attn_impl", "kvcache_partition_len"}:
-            raise ConversionError("지원하지 않는 Optimum 옵션입니다.")
-        if type(spec["options"].get("tensor_parallel_size", 1)) is not int or spec["options"].get("tensor_parallel_size", 1) != 1:
-            raise ConversionError("현재 엔진은 보드 한 장(tensor_parallel_size=1)을 사용합니다.")
+        if spec["passes"] or "reference_profile" in spec["options"]:
+            # Built from a recorded compile profile: the rule-free baseline and every rule variant
+            # (and batch sizes above 1) share one profile so that they can be compared on a board.
+            from .vendor import _check_spec
+            try:
+                _check_spec(spec)
+            except ValueError as exc:
+                raise ConversionError(str(exc)) from exc
+        else:
+            if shape["batch_size"] != 1:
+                raise ConversionError("참조 프로파일(options.reference_profile) 없는 전체 모델 경로는 batch_size=1을 지원합니다.")
+            if set(spec["options"]) - {"tensor_parallel_size", "attn_impl", "kvcache_partition_len"}:
+                raise ConversionError("지원하지 않는 Optimum 옵션입니다.")
+            if type(spec["options"].get("tensor_parallel_size", 1)) is not int or spec["options"].get("tensor_parallel_size", 1) != 1:
+                raise ConversionError("현재 엔진은 보드 한 장(tensor_parallel_size=1)을 사용합니다.")
     elif backend in {"torch-silu", "rbln-silu"}:
         target = "cpu" if backend == "torch-silu" else "CA22"
         if (spec["kind"], spec["model"], spec["revision"], spec["target"]) != ("subgraph", "builtin:silu-and-mul", "1", target):
