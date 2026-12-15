@@ -20,6 +20,8 @@ class Request:
     max_tokens: int
     prompt: list[int]
     workload: str
+    # Per-request targets in seconds ({"ttft_s", "tpot_s"}). None uses the targets of the router.
+    slo: dict | None = None
 
 
 def quantile(values, fraction):
@@ -51,28 +53,66 @@ def make_trace(seed, rate, count, token_pool, input_lengths, output_lengths):
     return trace
 
 
+def nearest_grid_key(grid, input_tokens, max_tokens):
+    """Key of the measured point closest to (input, output) on a log scale. None for an empty grid.
+
+    Online requests rarely have exactly a measured length, so their cost is approximated by the
+    nearest measured point.
+    """
+    if not grid:
+        return None
+
+    def distance(key):
+        inputs, outputs = (int(part) for part in key.split(":"))
+        return (math.log((input_tokens + 1) / (inputs + 1)) ** 2
+                + math.log((max_tokens + 1) / (outputs + 1)) ** 2, key)
+    return min(grid, key=distance)
+
+
 class Router:
-    def __init__(self, profiles, policy, slo):
+    """Assigns each request to one engine from measured profiles. A missing target has no limit.
+
+    A request whose length was not measured is refused, or with ``snap_to_grid`` uses the nearest
+    measured length.
+    """
+
+    def __init__(self, profiles, policy, slo, *, snap_to_grid=False):
         if policy not in POLICIES:
             raise ValueError(f"알 수 없는 정책: {policy}")
         self.profiles = profiles
         self.policy = policy
         self.slo = slo
+        self.snap_to_grid = snap_to_grid
         self.pending = {engine: [] for engine in profiles}
         self.round_robin = RoundRobinSelector()
 
     def complete(self, engine, request_id):
         self.pending[engine] = [job for job in self.pending[engine] if job[0] != request_id]
 
-    def candidates(self, request, now):
+    def _slo(self, request):
+        slo = request.slo if request.slo is not None else self.slo
+        return {"ttft_s": slo.get("ttft_s", math.inf), "tpot_s": slo.get("tpot_s", math.inf)}
+
+    def capable(self, request, engine):
+        """Grid key to use if this engine can take the request length, else None."""
+        profile = self.profiles[engine]
+        if not profile.get("ready", True):
+            return None
+        if request.input_tokens + request.max_tokens > profile["max_model_len"]:
+            return None
+        key = f"{request.input_tokens}:{request.max_tokens}"
+        if key in profile["grid"]:
+            return key
+        return nearest_grid_key(profile["grid"], request.input_tokens, request.max_tokens) if self.snap_to_grid else None
+
+    def candidates(self, request, now, allowed=None):
+        slo = self._slo(request)
         candidates = []
         for engine, profile in self.profiles.items():
-            if not profile.get("ready", True):
+            if allowed is not None and engine not in allowed:
                 continue
-            if request.input_tokens + request.max_tokens > profile["max_model_len"]:
-                continue
-            key = f"{request.input_tokens}:{request.max_tokens}"
-            if key not in profile["grid"]:
+            key = self.capable(request, engine)
+            if key is None:
                 continue
             point = profile["grid"][key]
             jobs = self.pending[engine]
@@ -80,16 +120,22 @@ class Router:
             wait += sum(job[2] for job in jobs[1:])
             ttft = wait + point["ttft_s"]
             duration = point["service_s"]
-            energy = duration * profile["incremental_power_w"]
-            meets_slo = ttft <= self.slo["ttft_s"] and point["tpot_s"] <= self.slo["tpot_s"]
+            energy = point["incremental_j"] if "incremental_j" in point else duration * profile["incremental_power_w"]
+            if key != f"{request.input_tokens}:{request.max_tokens}":
+                # The nearest point gives the pace and the power, the request its own output length.
+                measured, duration = duration, point["ttft_s"] + point["tpot_s"] * max(request.max_tokens - 1, 0)
+                energy = None if energy is None or measured <= 0 else energy * duration / measured
+            meets_slo = ttft <= slo["ttft_s"] and point["tpot_s"] <= slo["tpot_s"]
             candidates.append({"engine": engine, "queued": len(jobs), "wait_s": wait,
                                "ttft_s": ttft, "tpot_s": point["tpot_s"],
                                "finish_s": now + wait + duration, "service_s": duration,
-                               "estimated_incremental_j": energy, "meets_slo": meets_slo})
+                               "estimated_incremental_j": energy, "meets_slo": meets_slo,
+                               **({"grid_key": key} if self.snap_to_grid else {})})
         return candidates
 
-    def select(self, request, now):
-        candidates = self.candidates(request, now)
+    def select(self, request, now, allowed=None):
+        """``allowed`` limits this choice to a set of engine names, such as those with a free slot."""
+        candidates = self.candidates(request, now, allowed)
         if not candidates:
             return None, [], "no_capable_profiled_engine"
         fallback = False
@@ -102,8 +148,11 @@ class Router:
         else:
             eligible = [item for item in candidates if item["meets_slo"]]
             fallback = not eligible
-            if eligible:
-                selected = min(eligible, key=lambda item: (item["estimated_incremental_j"], item["finish_s"]))
+            measured = [item for item in eligible if item["estimated_incremental_j"] is not None]
+            if measured:
+                selected = min(measured, key=lambda item: (item["estimated_incremental_j"], item["finish_s"]))
+            elif eligible:
+                selected = min(eligible, key=lambda item: (item["finish_s"], item["engine"]))
             else:
                 selected = min(candidates, key=lambda item: (item["finish_s"], item["engine"]))
         self.pending[selected["engine"]].append((request.request_id, selected["finish_s"], selected["service_s"]))
@@ -121,6 +170,8 @@ def simulate(trace, profiles, policy, slo):
             router.complete(engine, request_id)
         engine, candidates, reason = router.select(request, request.arrival_s)
         row = {**asdict(request), "prompt": None, "engine": engine, "candidates": candidates, "reason": reason}
+        if request.slo is None:
+            del row["slo"]  # rows of traces without per-request targets keep their original keys
         if engine is None:
             rows.append({**row, "status": "rejected", "error": reason})
             continue
@@ -138,8 +189,13 @@ def simulate(trace, profiles, policy, slo):
 
 def summarize(rows, observation_s, slo):
     successful = [row for row in rows if row["status"] == "ok"]
-    passing = [row for row in successful if row["ttft_s"] <= slo["ttft_s"] and
-               (row["tpot_s"] is None or row["tpot_s"] <= slo["tpot_s"])]
+
+    def passes(row):
+        # A row carries its own targets when the request has them.
+        target = slo if row.get("slo") is None else row["slo"]
+        return row["ttft_s"] <= target.get("ttft_s", math.inf) and (
+            row["tpot_s"] is None or row["tpot_s"] <= target.get("tpot_s", math.inf))
+    passing = [row for row in successful if passes(row)]
     result = {"requests": len(rows), "successful": len(successful), "failed": len(rows) - len(successful),
               "observation_s": observation_s, "slo_fraction": len(passing) / len(rows) if rows else 0.0,
               "goodput_rps": len(passing) / observation_s if observation_s > 0 else 0.0,

@@ -339,3 +339,16 @@ def match_engine_profile(profiles, engine):
                   and p.get("runtime_versions") == engine.runtime_versions
                   and p.get("launch_env") == environment]
     return max(candidates, key=lambda p: p.get("measured_at", ""), default=None)
+
+
+def to_router_profile(profile):
+    """Converts a cost profile into the profile format of hetero_scheduler.Router."""
+    performance = profile["performance"]
+    grid = {}
+    for key in performance["grid"]:
+        inputs, outputs = parse_workload(key)
+        row = estimate(profile, inputs, outputs)
+        joules = row["incremental_j_per_token"]
+        grid[key] = {"ttft_s": row["ttft_s"], "tpot_s": row["tpot_s"], "service_s": row["e2e_s"],
+                     "incremental_j": None if joules is None else joules * outputs}
+    return {"max_model_len": int(performance["max_model_len"]), "grid": grid, "ready": True}
