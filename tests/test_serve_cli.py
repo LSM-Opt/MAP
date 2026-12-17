@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 from unified_vLLM import cli
 
-from unified_vLLM.policy import ProfilePolicy
+from unified_vLLM.policy import GpuFirstPolicy, ProfilePolicy
 
 from gateway_fakes import MODEL, Engine, measured, runtime_of
 
@@ -72,6 +72,14 @@ class ServeCommandTests(unittest.TestCase):
             self.assertEqual(self.serve("--policy", "earliest_finish", "--cost-profiles", "measured"), 1)
         self.assertEqual(self.serve("--policy", "earliest_finish"), 1)
         self.assertEqual(self.applications, [])
+
+    def test_gpu_first_predicts_only_if_asked_to(self):
+        self.assertIsNone(self.serve("--policy", "gpu_first").predictor)
+        self.assertEqual(self.serve("--policy", "gpu_first", "--slo-ttft-ms", "400"), 1)  # a target needs profiles
+        with patch.object(cli, "load_profiles", return_value=[measured(engine) for engine in self.runtime.engines]):
+            queue = self.serve("--policy", "gpu_first", "--cost-profiles", "measured")
+        self.assertIsInstance(queue.predictor, GpuFirstPolicy)
+        self.assertEqual(queue.policy, "gpu_first")
 
     def test_a_decision_log_that_cannot_be_written_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:

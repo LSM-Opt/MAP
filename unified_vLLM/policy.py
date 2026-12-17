@@ -12,6 +12,8 @@ from hetero_runtime.errors import ConfigurationError
 from hetero_runtime.plan import candidate_profiles
 from hetero_scheduler import Request, Router
 
+from .dispatch import is_gpu
+
 PROFILE_POLICIES = ("earliest_finish", "slo_energy")
 
 
@@ -115,3 +117,43 @@ class ProfilePolicy:
                 "calibrate": self.router.calibrate,
                 "engines": {name: {"outstanding": self.router.outstanding(name), "calibration": self.router.calibration[name]}
                             for name in self.profiles}}
+
+
+class GpuFirstPolicy(ProfilePolicy):
+    """Sends a request to a GPU as long as it is predicted to meet its targets there, also if it has
+    to wait for a slot, and to another engine only if the GPUs would be late.
+
+    The engine is chosen when the request arrives (``reserve``). A request without a first-token
+    target does not wait for a full engine while another one has a free slot. If no engine is
+    predicted to meet the targets, the one with the earliest first token is used.
+    """
+
+    def __init__(self, profiles, **options):
+        super().__init__("earliest_finish", profiles, **options)
+        self.name = "gpu_first"
+
+    def reserve(self, engines, request, now):
+        """The engine for a request that has just arrived and the decision record. The request counts
+        as work of that engine at once, so later predictions include it.
+        """
+        prepared = self.prepare(request)
+        targets = self.slo if prepared.slo is None else prepared.slo
+        by_name = {engine.spec.logical: engine for engine in engines}
+        options = self.router.candidates(prepared, now, allowed=set(by_name))
+        for item in options:
+            item.pop("_job", None)
+
+        def suitable(item):
+            free = item["queued"] < self.profiles[item["engine"]]["slots"]
+            return item["meets_slo"] and not item["harmed"] and (free or "ttft_s" in targets)
+        fitting = [item for item in options if suitable(item)]
+        gpus = [item for item in fitting if is_gpu(by_name[item["engine"]])]
+        if fitting:
+            reason = "gpu_within_targets" if gpus else "gpu_would_be_late"
+            pick = min(gpus or fitting, key=lambda item: (item["wait_s"], item["queued"], item["ttft_s"], item["engine"]))
+        else:
+            reason = "no_engine_within_targets"
+            pick = min(options, key=lambda item: (item["ttft_s"], item["engine"]))
+        name = pick["engine"]
+        self.router.select(prepared, now, allowed={name})  # enters the request into the model
+        return by_name[name], self.decision(name, options, reason, request)

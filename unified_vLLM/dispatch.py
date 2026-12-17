@@ -11,7 +11,9 @@ When several engines have room, the policy chooses:
 - ``least_load``: the one with the fewest sequences in progress, equal ones in turn
 - ``fastest_first``: one of the engines with the shortest measured time per output token. A slower
   one is used when the faster ones are full
-- a policy object (policy.ProfilePolicy): the best one by predicted time or energy
+- ``gpu_first``: a GPU, or another engine when the GPUs are full
+- a policy object (policy.ProfilePolicy): the best one by predicted time or energy. One with
+  ``reserve`` chooses when the request arrives, and the request then waits for that engine
 
 Each choice is kept with its reason and, at the end of the request, with what was measured.
 """
@@ -30,7 +32,7 @@ from hetero_runtime.online import engine_slots
 
 logger = logging.getLogger(__name__)
 
-POLICIES = ("round_robin", "least_load", "fastest_first")
+POLICIES = ("round_robin", "least_load", "fastest_first", "gpu_first")
 # For an engine that does not say how many sequences it runs: the usual max_num_seqs of vLLM.
 DEFAULT_SLOTS = 256
 # A waiting request looks at its deadline, its client and the state of the engines at least
@@ -75,6 +77,11 @@ class _Waiter:
     weight: int
     request: dict
     future: asyncio.Future
+    decision: dict | None = None  # made on arrival by a policy with ``reserve``
+
+
+def is_gpu(engine):
+    return engine.spec.device.kind == "GPU"
 
 
 def slots_of(engine):
@@ -131,6 +138,7 @@ class Dispatcher:
         function that tells whether the client has gone; its request then leaves the queue.
         """
         started = time.monotonic()
+        deadline = math.inf if timeout is None else started + timeout
         candidates = [engine for engine in (self.runtime.engines if candidates is None else candidates)
                       if self.limit(engine) >= weight]
         if self.predictor is not None:
@@ -139,16 +147,32 @@ class Dispatcher:
                 raise self._reject("이 요청의 길이를 처리할 엔진이 없습니다.", "no_capable_engine", 400)
         if not candidates:
             raise self._reject("이 요청이 만드는 시퀀스 수를 한 번에 처리할 엔진이 없습니다.", "no_capable_engine", 400)
-        waiter = _Waiter(candidates, weight, request or {}, asyncio.get_running_loop().create_future())
+        if not hasattr(self.predictor, "reserve"):
+            return await self._queue(candidates, request or {}, weight, started, deadline, disconnected)
+        while True:
+            self._check_ready(candidates)
+            now = time.monotonic()
+            engine, decision = self.predictor.reserve([item for item in candidates if item.ready()], request, now)
+            try:
+                return await self._queue([engine], request, weight, started, deadline, disconnected, decision)
+            except BaseException as exc:
+                self.predictor.complete(engine, request["request_id"], time.monotonic(), None)
+                candidates = [item for item in candidates if item is not engine]
+                # The chosen engine failed while the request was waiting for it: choose another one.
+                if not (isinstance(exc, DispatchError) and exc.code == "not_ready" and candidates):
+                    raise
+
+    async def _queue(self, candidates, request, weight, started, deadline, disconnected, decision=None):
+        waiter = _Waiter(candidates, weight, request, asyncio.get_running_loop().create_future(), decision)
         self._waiters.append(waiter)
         self.wake()
         try:
             if not waiter.future.done():
-                self._check_ready(waiter)
+                self._check_ready(candidates)
                 if len(self._waiters) > self.max_queue:
                     raise self._reject(f"대기열이 가득 찼습니다 (max_queue={self.max_queue}).", "queue_full")
                 self.queued_total += 1
-                await self._wait(waiter, math.inf if timeout is None else started + timeout, disconnected)
+                await self._wait(waiter, deadline, disconnected)
             lease = waiter.future.result()
         except BaseException:
             self._leave(waiter)
@@ -166,12 +190,12 @@ class Dispatcher:
                 self.wake()  # an engine may have recovered without a release
             if waiter.future.done():
                 return
-            self._check_ready(waiter)
+            self._check_ready(waiter.candidates)
             if disconnected is not None and await disconnected():
                 raise self._reject("클라이언트가 대기 중에 연결을 끊었습니다.", "client_disconnected", 499)
 
-    def _check_ready(self, waiter):
-        if not any(engine.ready() for engine in waiter.candidates):
+    def _check_ready(self, candidates):
+        if not any(engine.ready() for engine in candidates):
             raise self._reject("요청을 처리할 준비된 엔진이 없습니다.", "not_ready")
 
     def _leave(self, waiter):
@@ -216,10 +240,13 @@ class Dispatcher:
         if self.predictor is not None:
             return self.predictor.choose(available, request, now)
         reason, details = "next_in_turn", {}
-        if self.policy == "least_load":
+        if self.policy == "gpu_first":
+            gpus = [engine for engine in available if is_gpu(engine)]
+            available = gpus or available
+        if self.policy in ("least_load", "gpu_first"):
             fewest = min(self.inflight[engine.spec.logical] for engine in available)
             available = [engine for engine in available if self.inflight[engine.spec.logical] == fewest]
-            reason = "fewest_in_progress"
+            reason = "fewest_in_progress" if self.policy == "least_load" else "gpu_with_room" if gpus else "gpus_full"
         elif self.policy == "fastest_first":
             paces = {engine.spec.logical: self.pace(engine.spec.logical) for engine in available}
             best = min((pace for pace in paces.values() if pace is not None), default=math.inf)
@@ -233,7 +260,10 @@ class Dispatcher:
 
     def _bind(self, waiter, available):
         now = time.monotonic()
-        engine, decision = self._choose(available, waiter.request, now)
+        if waiter.decision is None:
+            engine, decision = self._choose(available, waiter.request, now)
+        else:
+            engine, decision = available[0], waiter.decision
         self.inflight[engine.spec.logical] += waiter.weight
         self.dispatched_total += 1
         return Lease(engine, waiter.weight, now, waiter.request, decision)
@@ -258,8 +288,14 @@ class Dispatcher:
         if comparable and observed.get("output_tokens"):
             self._paces[lease.engine.spec.logical].append(observed["service_s"] / observed["output_tokens"])
         if self.predictor is not None:
+            if comparable and hasattr(self.predictor, "reserve"):
+                # This prediction was made on arrival and includes the time in the queue.
+                observed_by_policy = {key: None if observed[key] is None else observed[key] + lease.queue_s
+                                      for key in ("ttft_s", "service_s")}
+            else:
+                observed_by_policy = observed
             self.predictor.complete(lease.engine, lease.request["request_id"], time.monotonic(),
-                                    observed if comparable else None)
+                                    observed_by_policy if comparable else None)
         self._record({"request_id": lease.request.get("request_id"), "engine": lease.engine.spec.logical,
                       "queue_s": lease.queue_s, "completed": completed, "status": status,
                       "observed": observed, "decision": lease.decision})

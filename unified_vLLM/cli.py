@@ -25,7 +25,7 @@ from hetero_runtime.plan import prepare_plan
 from hetero_runtime.processes import bind_listener
 from hetero_runtime.profiler import profile_engine
 from .dispatch import POLICIES, Dispatcher, slots_of
-from .policy import PROFILE_POLICIES, ProfilePolicy, engine_profiles, parse_slo_class
+from .policy import PROFILE_POLICIES, GpuFirstPolicy, ProfilePolicy, engine_profiles, parse_slo_class
 from .server import create_app
 
 
@@ -140,7 +140,8 @@ def add_routing_arguments(command):
     group.add_argument("--policy", choices=POLICIES + PROFILE_POLICIES, default="round_robin",
                        help="자리가 있는 엔진이 여럿일 때 고르는 기준. round_robin: 차례대로, "
                             "least_load: 진행 중인 요청이 가장 적은 엔진, "
-                            "fastest_first: 실제로 잰 토큰당 시간이 짧은 엔진부터, earliest_finish: 가장 먼저 끝날 것으로 예측한 엔진, "
+                            "fastest_first: 실제로 잰 토큰당 시간이 짧은 엔진부터, gpu_first: GPU부터(비용 프로파일과 시간 목표를 "
+                            "주면 GPU에서 늦어질 요청만 다른 엔진으로), earliest_finish: 가장 먼저 끝날 것으로 예측한 엔진, "
                             "slo_energy: 시간 목표를 지키면서 에너지가 가장 적게 드는 엔진. earliest_finish와 slo_energy는 모든 엔진의 "
                             "비용 프로파일이 필요하고 목표는 --slo-ttft-ms, --slo-tpot-ms입니다. (기본: round_robin)")
     group.add_argument("--slo-class", action="append", default=[], type=slo_class, metavar="NAME=TTFT_MS:TPOT_MS",
@@ -158,13 +159,18 @@ def add_routing_arguments(command):
 
 
 def routing_policy(args, plan, runtime):
-    """The policy name, or a policy object for the policies that predict from cost profiles."""
-    if args.policy not in PROFILE_POLICIES:
+    """The policy name, or a policy object for the policies that predict from cost profiles. gpu_first
+    predicts only if profiles or something that needs them are given.
+    """
+    slo = slo_targets(args)
+    if args.policy not in PROFILE_POLICIES and not (
+            args.policy == "gpu_first" and (args.cost_profiles or slo or args.slo_class or args.calibrate)):
         return args.policy
     slots = {engine.spec.logical: slots_of(engine) for engine in runtime.engines}
     profiles = engine_profiles(plan, slots, load_profiles(args.cost_profiles) if args.cost_profiles else [])
-    return ProfilePolicy(args.policy, profiles, slo=slo_targets(args), classes=dict(args.slo_class),
-                         default_max_tokens=args.default_max_tokens, calibrate=args.calibrate)
+    options = {"slo": slo, "classes": dict(args.slo_class), "default_max_tokens": args.default_max_tokens,
+               "calibrate": args.calibrate}
+    return GpuFirstPolicy(profiles, **options) if args.policy == "gpu_first" else ProfilePolicy(args.policy, profiles, **options)
 
 
 def make_dispatcher(args, plan, runtime):
@@ -370,8 +376,9 @@ def main(argv=None):
             parser.error("port는 1~65535, timeout은 양수여야 합니다.")
         if args.freeze_depth < -1 or args.max_queue < 0 or args.default_max_tokens < 1:
             parser.error("--freeze-depth는 -1 이상, --max-queue는 0 이상, --default-max-tokens는 1 이상이어야 합니다.")
-        if args.policy not in PROFILE_POLICIES and (args.slo_class or args.calibrate):
-            parser.error(f"--slo-class와 --calibrate는 예측 기반 정책({', '.join(PROFILE_POLICIES)})에서만 씁니다.")
+        predicting = (*PROFILE_POLICIES, "gpu_first")
+        if args.policy not in predicting and (args.slo_class or args.calibrate):
+            parser.error(f"--slo-class와 --calibrate는 예측할 수 있는 정책({', '.join(predicting)})에서만 씁니다.")
         listener = bind_listener(args.host, args.port)
         plan = prepare_plan(args.model, args.config, args.idx, selection=selection_from(args))
         runtime = OnlineRuntime(plan, args.startup_timeout, selector=RoundRobinSelector())
