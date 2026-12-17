@@ -39,7 +39,8 @@ def completion(body, *, tokens=None, usage=True, finish="length", done=True):
 
 def engine_spec(**changes):
     values = {"logical": "NPU0", "device": CA22, "engine_args": {"max_model_len": 4096}, "model": "/compiled",
-              "runtime_versions": {"vllm": "0.13.0"}, "env": {"VLLM_RBLN_SAMPLER": "0", "RBLN_DEVICES": "0"}}
+              "runtime_versions": {"vllm": "0.13.0"}, "effective": {},
+              "env": {"VLLM_RBLN_SAMPLER": "0", "RBLN_DEVICES": "0"}}
     return SimpleNamespace(**{**values, **changes})
 
 

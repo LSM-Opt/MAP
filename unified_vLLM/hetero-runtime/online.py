@@ -5,6 +5,7 @@ import atexit
 import json
 import logging
 from pathlib import Path
+import re
 import secrets
 import subprocess
 import tempfile
@@ -32,11 +33,30 @@ def engine_device_info(spec, profile):
 
 
 def engine_slots(spec):
-    """Sequences this engine runs at once: its max_num_seqs, which for CA22 defaults to the compiled
-    batch size. None when the option is not set and the engine's own default applies.
+    """Sequences to run on this engine at once: the requested max_num_seqs, at most what the engine
+    enforces. None when neither is known and the engine's own default applies.
     """
-    value = spec.engine_args.get("max_num_seqs")
-    return value if type(value) is int and value > 0 else None
+    values = [value for value in (spec.engine_args.get("max_num_seqs"), spec.effective.get("max_num_seqs"))
+              if type(value) is int and value > 0]
+    return min(values) if values else None
+
+
+def config_report(spec, observed=None):
+    """The requested engine options next to what the engine enforces and reports.
+
+    ``effective`` is known before the start (plan.effective_limits) and ``observed`` is read from
+    the running engine, which wins where both are present. A difference is not an error.
+    """
+    requested = {option: spec.engine_args[option] for option in ("max_num_seqs", "max_model_len", "block_size")
+                 if option in spec.engine_args}
+    observed = dict(observed or {})
+    differences = []
+    for option, wanted in requested.items():
+        actual = observed.get(option, spec.effective.get(option))
+        if actual is not None and actual != wanted:
+            differences.append({"option": option, "requested": wanted, "engine": actual,
+                                "source": "observed" if option in observed else spec.effective.get("source")})
+    return {"requested": requested, "effective": dict(spec.effective), "observed": observed, "differences": differences}
 
 
 def engine_cli_args(options):
@@ -68,6 +88,8 @@ class OnlineEngine:
         self.chat_template = None
         self.url = None
         self.log_path = None
+        # Limits read back from the running engine (config_report).
+        self.observed = {}
         self._stop = threading.Event()
         self._process_lock = threading.Lock()
         self._health_lock = asyncio.Lock()
@@ -115,6 +137,10 @@ class OnlineEngine:
                                                         {"role": "user", "content": "template check"}]})
                             self.chat_template = tokenized.status_code == 200
                             logger.info("chat_template logical=%s supported=%s", self.spec.logical, self.chat_template)
+                            self.observed = self.read_back(response.json()["data"])
+                            for item in config_report(self.spec, self.observed)["differences"]:
+                                logger.warning("engine option differs logical=%s option=%s requested=%s engine=%s source=%s",
+                                               self.spec.logical, *item.values())
                             self.load_seconds = time.perf_counter() - started
                             self.state = "ready"
                             logger.info("engine ready logical=%s role=%s load_seconds=%.3f log=%s",
@@ -128,6 +154,25 @@ class OnlineEngine:
             self.state = "failed"
             self.close()
             raise
+
+    def read_back(self, models):
+        """Limits the running engine reports: the context length from /v1/models and, for vllm-rbln,
+        the options its log says it replaced with the compiled shape.
+        """
+        observed = {}
+        limit = next((item.get("max_model_len") for item in models if item.get("id") == self.public_model), None)
+        if type(limit) is int:
+            observed["max_model_len"] = limit
+        try:
+            text = self.log_path.read_text(errors="replace")
+        except OSError:
+            return observed
+        for option, pattern in (("max_num_seqs", r"scheduler_config\.max_num_seqs from \d+ to (\d+)"),
+                                ("block_size", r"block_size from \d+ to (\d+)")):
+            found = re.findall(r"Updating [^\n]*" + pattern, text)
+            if found:
+                observed[option] = int(found[-1])
+        return observed
 
     def request_stop(self):
         self._stop.set()
@@ -216,6 +261,7 @@ class OnlineRuntime:
                  "ready": engine.ready(), "state": engine.state,
                  "model": engine.spec.model, "load_seconds": engine.load_seconds,
                  "chat_template": engine.chat_template,
+                 "config": config_report(engine.spec, engine.observed),
                  "completed_requests": self.completed[engine.spec.logical],
                  "log_path": str(engine.log_path)}
                 for engine in self.engines

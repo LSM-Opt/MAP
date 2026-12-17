@@ -13,6 +13,7 @@ import yaml
 
 from hetero_runtime import cost, plan as planner
 from hetero_runtime.devices import Device, Inventory
+from hetero_runtime.online import OnlineEngine, OnlineRuntime, config_report, engine_slots
 
 MODEL = "Qwen/Qwen3-0.6B"
 COMPILED = {"batch_size": 4, "max_seq_len": 8192, "kvcache_block_size": 4096, "decoder_batch_sizes": [4, 2, 1],
@@ -59,6 +60,42 @@ class EngineConfigTests(unittest.TestCase):
     def test_a_thread_limit_from_the_shell_is_kept(self):
         os.environ["OMP_NUM_THREADS"] = "2"
         self.assertEqual(self.engines()["NPU0"].env["OMP_NUM_THREADS"], "2")
+
+    def differences(self, report):
+        return {item["option"]: (item["requested"], item["engine"], item["source"]) for item in report["differences"]}
+
+    def test_the_plan_records_what_each_engine_enforces(self):
+        engines = self.engines()
+        self.assertEqual(engines["NPU0"].effective, {"source": "rbln_config.json", "max_num_seqs": 4,
+                                                     "max_model_len": 8192, "block_size": 4096})
+        self.assertEqual(config_report(engines["NPU0"])["differences"], [])
+        self.assertEqual(engines["GPU0"].effective, {"source": "engine_args", "max_model_len": 4096})
+        self.assertEqual((engine_slots(engines["NPU0"]), engine_slots(engines["GPU0"])), (4, None))
+
+    def test_a_smaller_request_than_the_compiled_shape_is_reported(self):
+        engine = self.engines(max_num_seqs=1, max_model_len=2048)["NPU0"]
+        self.assertEqual(engine_slots(engine), 1)
+        self.assertEqual(self.differences(config_report(engine)), {"max_num_seqs": (1, 4, "rbln_config.json"),
+                                                                   "max_model_len": (2048, 8192, "rbln_config.json")})
+        # What the running engine says counts more than what the compiled shape suggests.
+        self.assertEqual(self.differences(config_report(engine, {"max_num_seqs": 2, "max_model_len": 2048})),
+                         {"max_num_seqs": (1, 2, "observed")})
+
+    def test_limits_are_read_back_from_the_running_engine(self):
+        engine = OnlineEngine(self.engines(max_num_seqs=1)["NPU0"], MODEL, 10)
+        engine.log_path = self.root / "engine.log"
+        engine.log_path.write_text("INFO Updating scheduler_config.max_num_seqs from 1 to 4 based on rbln_config.json\n"
+                                   "INFO Updating scheduler_config.max_num_batched_tokens from 2048 to 8192\n")
+        models = [{"id": "other", "max_model_len": 1}, {"id": MODEL, "max_model_len": 8192}]
+        self.assertEqual(engine.read_back(models), {"max_model_len": 8192, "max_num_seqs": 4})
+        engine.log_path = self.root / "missing.log"
+        self.assertEqual(engine.read_back([]), {})
+
+    def test_status_shows_the_report_of_each_engine(self):
+        runtime = OnlineRuntime(planner.prepare_plan(MODEL, self.config, engine_options={"max_num_seqs": 2}))
+        rows = {row["logical"]: row["config"] for row in runtime.status()["engines"]}
+        self.assertEqual(self.differences(rows["NPU1"]), {"max_num_seqs": (2, 4, "rbln_config.json")})
+        self.assertEqual(rows["GPU0"]["differences"], [])
 
 
 if __name__ == "__main__":

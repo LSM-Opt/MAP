@@ -49,6 +49,8 @@ class EngineSpec:
     role: str = "full"
     artifact_id: str | None = None
     runtime_versions: dict = field(default_factory=dict)
+    # What the engine enforces regardless of engine_args (effective_limits).
+    effective: dict = field(default_factory=dict)
 
 
 @dataclass
@@ -132,6 +134,24 @@ def rbln_board_count(compiled):
     return width
 
 
+def effective_limits(vendor, args, compiled=None):
+    """The limits the engine will really apply and where they come from.
+
+    vllm-rbln on the optimum path replaces max_num_seqs, max_model_len and block_size with the
+    compiled shape, also when a smaller value was requested. Other engines are taken to follow
+    their options.
+    """
+    if vendor == "rebellions" and compiled is not None:
+        limits = {"source": RBLN_CONFIG_FILE}
+        for option, key in (("max_num_seqs", "batch_size"), ("max_model_len", "max_seq_len"),
+                            ("block_size", "kvcache_block_size")):
+            if type(compiled.get(key)) is int and compiled[key] > 0:
+                limits[option] = compiled[key]
+        return limits
+    return {"source": "engine_args", **{option: args[option] for option in ("max_num_seqs", "max_model_len")
+                                        if type(args.get(option)) is int}}
+
+
 def rebellions_engine(device, model, args):
     """Pins one optimum-path engine to one board. It follows the startup environment verified on
     PC3.
@@ -142,7 +162,8 @@ def rebellions_engine(device, model, args):
         raise UnsupportedConfigurationError(
             f"보드 {boards}장을 한 엔진으로 묶는 RSD 산출물은 아직 지원하지 않습니다: {model}",
             stage="model_compatibility", action="보드 한 장용으로 컴파일한 산출물을 지정하세요.")
-    # The compiled shape is the limit. The user may only make it smaller.
+    # The compiled shape is the limit. A smaller value is accepted, but the engine itself runs the
+    # compiled shape (effective_limits).
     for option, key in (("max_num_seqs", "batch_size"), ("max_model_len", "max_seq_len")):
         limit = compiled.get(key)
         if type(limit) is not int or limit <= 0:
@@ -401,9 +422,11 @@ def prepare_plan(model, config=None, idx=AUTO, engine_options=None, selection=No
             args["model_loader_extra_config"] = {**extra, "dev_no": int(device.index)}
             env["CUDA_VISIBLE_DEVICES"] = ""
             env["VLLM_PLUGINS"] = "mblt,mblt_models"
+        compiled = read_rbln_config(actual_model) if device.vendor == "rebellions" else None
         engines.append(EngineSpec(logical, device, python, actual_model, args, env,
                                   artifact_id=runtime.get("_artifact", {}).get("artifact_id"),
-                                  runtime_versions=checked[key]))
+                                  runtime_versions=checked[key],
+                                  effective=effective_limits(device.vendor, args, compiled)))
 
     report = None
     if selection:
