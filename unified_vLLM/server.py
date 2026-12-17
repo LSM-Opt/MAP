@@ -1,4 +1,7 @@
 """Public HTTP API. Model inference and chat template handling are left to the upstream vLLM server.
+
+Requests pass through the gateway queue (dispatch.Dispatcher), which binds each one to an engine
+when that engine has room.
 """
 
 import asyncio
@@ -15,10 +18,27 @@ import anyio
 
 from hetero_runtime.errors import UnifiedVLLMError
 from hetero_runtime.online import engine_device_info
+from .dispatch import Dispatcher, DispatchError
 from .pd import prefill_body, validate_transfer
 from .progress import RequestProgress
 
 logger = logging.getLogger(__name__)
+
+
+class GatewayStream(StreamingResponse):
+    """A stream that always calls ``finalize(sent)``, even if sending fails before it starts."""
+
+    def __init__(self, content, *, finalize, **kwargs):
+        super().__init__(content, **kwargs)
+        self.finalize = finalize
+
+    async def __call__(self, scope, receive, send):
+        sent = False
+        try:
+            await super().__call__(scope, receive, send)
+            sent = True
+        finally:
+            await self.finalize(sent)
 
 
 def api_error(message, status=400, code="invalid_request_error"):
@@ -35,7 +55,22 @@ def device_headers(engines, profile):
     )}
 
 
-def create_app(runtime, request_timeout=600):
+def is_chat(path):
+    return path.endswith("/chat/completions")
+
+
+def sequence_count(body, path):
+    """Sequences one HTTP request starts in the engine: ``n`` for each of its prompts."""
+    n, prompt = body.get("n"), body.get("prompt")
+    several = (not is_chat(path) and isinstance(prompt, list) and prompt
+               and all(isinstance(item, (str, list)) for item in prompt))
+    return (n if type(n) is int and n > 0 else 1) * (len(prompt) if several else 1)
+
+
+def create_app(runtime, request_timeout=600, dispatcher=None):
+    """Without ``dispatcher`` a queue with the default settings is used."""
+    dispatcher = dispatcher or Dispatcher(runtime)
+
     @asynccontextmanager
     async def lifespan(app):
         # Do not block the event loop during model loading. uvicorn accepts requests only after
@@ -49,6 +84,7 @@ def create_app(runtime, request_timeout=600):
             await asyncio.to_thread(runtime.close)
 
     app = FastAPI(title="unified_vLLM prototype", lifespan=lifespan)
+    app.state.dispatcher = dispatcher
     progress = RequestProgress(active_ttl=request_timeout * 2 + 60)
 
     @app.get("/requests/{request_id}/progress")
@@ -64,7 +100,8 @@ def create_app(runtime, request_timeout=600):
         if not runtime.closed:
             for engine in runtime.engines:
                 await engine.check_health(app.state.client)
-        snapshot = runtime.status()
+            dispatcher.wake()  # an engine that recovered can serve the requests already waiting
+        snapshot = {**runtime.status(), "dispatch": dispatcher.status()}
         # With a failed device among independent engines the gateway still serves: "ready" is then
         # false and "unavailable" names the engine.
         return JSONResponse(snapshot, status_code=200 if snapshot["serving"] else 503)
@@ -107,7 +144,7 @@ def create_app(runtime, request_timeout=600):
         if type(body.get("stream", False)) is not bool:
             return api_error("stream은 true/false여야 합니다.")
         path = request.url.path
-        if path.endswith("/chat/completions"):
+        if is_chat(path):
             if any(getattr(engine, "chat_template", None) is False for engine in runtime.engines):
                 return api_error("프로파일 모델에 chat template이 없습니다. 대화용 모델을 선택하세요.")
             messages = body.get("messages")
@@ -131,80 +168,119 @@ def create_app(runtime, request_timeout=600):
 
         started = time.perf_counter()
         client = app.state.client
-        prefill = None
+        weight = sequence_count(body, path)
+        queued = 0.0
+        prefill = transfer = None
+
+        async def acquire(candidates):
+            nonlocal queued
+            lease = await dispatcher.acquire(candidates, request_timeout, weight=weight)
+            queued += lease.queue_s
+            return lease
+
+        def response_headers(*engines):
+            return {**device_headers(engines, runtime.plan.profile), "x-unified-vllm-queue-seconds": f"{queued:.6f}"}
+
+        # The prefill slot is taken, used and returned before a decode slot is asked for.
+        lease = None
         try:
-            # This selection runs without await, so the order is decided on a single event loop.
-            selected = runtime.select()
             if runtime.plan.profile.pd_disaggregation:
-                prefill = runtime.select([item for item in runtime.engines if item.spec.role == "prefill"])
-                pre = await client.post(prefill.url + path, headers=prefill.headers, json=prefill_body(body))
+                prefill_request = prefill_body(body)
+                held = await acquire([item for item in runtime.engines if item.spec.role == "prefill"])
+                prefill = held.engine
+                try:
+                    pre = await client.post(prefill.url + path, headers=prefill.headers, json=prefill_request)
+                finally:
+                    dispatcher.release(held)
                 if pre.status_code >= 400:
-                    progress.finish(request_id)
                     return Response(pre.content, status_code=pre.status_code, media_type="application/json",
-                                    headers=device_headers([prefill], runtime.plan.profile))
+                                    headers=response_headers(prefill))
                 progress.add(request_id, "prefill_done",
                              device=engine_device_info(prefill.spec, runtime.plan.profile))
                 transfer = validate_transfer(pre.json().get("kv_transfer_params"))
                 body = {**body, "kv_transfer_params": transfer}
                 runtime.completed[prefill.spec.logical] += 1
+            lease = await acquire([item for item in runtime.engines if item.spec.role != "prefill"])
+        except DispatchError as exc:
+            return api_error(str(exc), exc.status, exc.code)
+        except UnifiedVLLMError as exc:
+            return api_error(str(exc), 400, exc.code)
+        except (httpx.HTTPError, ValueError) as exc:
+            return api_error(str(exc), 502, "backend_error")
+        finally:
+            if lease is None:
+                progress.finish(request_id)
+        selected = lease.engine
+
+        def finish():
+            """Every path below ends here exactly once and returns the slot."""
+            progress.finish(request_id)
+            dispatcher.release(lease)
+
+        try:
+            if prefill is not None:
                 logger.info("pd transfer prefill=%s decode=%s remote_engine=%s blocks=%s",
                             prefill.spec.logical, selected.spec.logical, transfer["remote_engine_id"],
                             sum(len(group) for group in transfer["remote_block_ids"]))
-
             outgoing = client.build_request("POST", selected.url + path, headers=selected.headers, json=body)
             if prefill is not None:
                 # NIXL fetches the KV inside the Decode engine. Here only the entry into the
                 # transfer stage is reported.
                 progress.add(request_id, "kv_transfer_requested", connector="NIXL")
             upstream = await client.send(outgoing, stream=True)
-        except UnifiedVLLMError as exc:
-            progress.finish(request_id)
-            return api_error(str(exc), 400, exc.code)
         except (httpx.HTTPError, ValueError) as exc:
-            progress.finish(request_id)
+            finish()
             return api_error(str(exc), 502, "backend_error")
+        except BaseException:
+            finish()
+            raise
 
-        participants = [prefill, selected] if prefill is not None else [selected]
-        response_headers = device_headers(participants, runtime.plan.profile)
-        content_type = upstream.headers.get("content-type", "application/json")
+        async def close(completed):
+            """Closes the upstream response, so that vLLM cancels a request still in progress, and
+            then returns the slot.
+            """
+            try:
+                with anyio.CancelScope(shield=True):
+                    await upstream.aclose()
+            except Exception:
+                logger.warning("closing the response of %s failed", selected.spec.logical, exc_info=True)
+            finally:
+                finish()
+                if completed:
+                    runtime.completed[selected.spec.logical] += 1
+                logger.info("online request device=%s completed=%s queue_seconds=%.3f elapsed_seconds=%.3f",
+                            selected.spec.logical, completed, queued, time.perf_counter() - started)
+
+        headers = {**response_headers(*([prefill] if prefill is not None else []), selected),
+                   "content-type": upstream.headers.get("content-type", "application/json")}
         if not body.get("stream") or upstream.status_code >= 400:
+            completed = False
             try:
                 content = await upstream.aread()
+                completed = upstream.status_code < 400
             except httpx.HTTPError as exc:
                 return api_error(str(exc), 502, "backend_error")
             finally:
-                progress.finish(request_id)
-                await upstream.aclose()
-            if upstream.status_code < 400:
-                runtime.completed[selected.spec.logical] += 1
-                logger.info("online completed device=%s elapsed_seconds=%.3f",
-                            selected.spec.logical, time.perf_counter() - started)
-            return Response(content, status_code=upstream.status_code,
-                            headers={**response_headers, "content-type": content_type})
+                await close(completed)
+            return Response(content, status_code=upstream.status_code, headers=headers)
+
+        exhausted = False
 
         async def stream():
-            completed = False
+            nonlocal exhausted
             try:
                 async for chunk in upstream.aiter_bytes():
                     yield chunk
-                completed = True
+                exhausted = True
             except httpx.HTTPError as exc:
                 # Once the SSE headers are sent, the HTTP status cannot be changed.
                 payload = {"error": {"message": str(exc), "type": "backend_error"}}
                 yield ("data: " + json.dumps(payload) + "\n\n").encode()
-            finally:
-                progress.finish(request_id)
-                # Close the upstream on client cancellation too, so that vLLM cancels the request in
-                # progress.
-                with anyio.CancelScope(shield=True):
-                    await upstream.aclose()
-                if completed:
-                    runtime.completed[selected.spec.logical] += 1
-                logger.info("online stream device=%s completed=%s elapsed_seconds=%.3f",
-                            selected.spec.logical, completed, time.perf_counter() - started)
 
-        return StreamingResponse(stream(), status_code=upstream.status_code,
-                                 headers={**response_headers, "content-type": content_type, "cache-control": "no-cache",
-                                          "x-accel-buffering": "no"})
+        async def finalize(sent):
+            await close(sent and exhausted)
+
+        return GatewayStream(stream(), finalize=finalize, status_code=upstream.status_code,
+                             headers={**headers, "cache-control": "no-cache", "x-accel-buffering": "no"})
 
     return app
