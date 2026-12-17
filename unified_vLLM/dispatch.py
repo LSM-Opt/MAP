@@ -4,6 +4,11 @@ Every engine has slots, the number of sequences it runs at once. A request that 
 waits here, in arrival order, and goes to the first engine that can take it, so nothing gets stuck
 behind a slow engine. ``freeze_depth`` is how many requests beyond its slots an engine may be given
 in advance: 0 for none, None for no limit, which binds every request on arrival.
+
+When several engines have room, the policy chooses:
+
+- ``round_robin``: each in turn
+- ``least_load``: the one with the fewest sequences in progress, equal ones in turn
 """
 
 import asyncio
@@ -18,6 +23,7 @@ from hetero_runtime.online import engine_slots
 
 logger = logging.getLogger(__name__)
 
+POLICIES = ("round_robin", "least_load")
 # For an engine that does not say how many sequences it runs: the usual max_num_seqs of vLLM.
 DEFAULT_SLOTS = 256
 # A waiting request looks at its deadline, its client and the state of the engines at least
@@ -52,12 +58,15 @@ class _Waiter:
 
 
 class Dispatcher:
-    def __init__(self, runtime, *, freeze_depth=0, max_queue=1024):
+    def __init__(self, runtime, *, policy="round_robin", freeze_depth=0, max_queue=1024):
+        if policy not in POLICIES:
+            raise ValueError(f"알 수 없는 배정 정책: {policy}. 사용 가능: {', '.join(POLICIES)}")
         if freeze_depth is not None and (type(freeze_depth) is not int or freeze_depth < 0):
             raise ValueError("freeze_depth는 0 이상의 정수 또는 None(상한 없음)이어야 합니다.")
         if type(max_queue) is not int or max_queue < 0:
             raise ValueError("max_queue는 0 이상의 정수여야 합니다.")
         self.runtime = runtime
+        self.policy = policy
         self.freeze_depth = freeze_depth
         self.max_queue = max_queue
         self.slots = {engine.spec.logical: engine_slots(engine.spec) or DEFAULT_SLOTS for engine in runtime.engines}
@@ -159,8 +168,14 @@ class Dispatcher:
                 logger.exception("choosing an engine failed")
                 waiter.future.set_exception(self._reject(str(exc), "routing_error", 500))
 
+    def _choose(self, available):
+        if self.policy == "least_load":
+            fewest = min(self.inflight[engine.spec.logical] for engine in available)
+            available = [engine for engine in available if self.inflight[engine.spec.logical] == fewest]
+        return self.runtime.select(available)
+
     def _bind(self, waiter, available):
-        engine = self.runtime.select(available)
+        engine = self._choose(available)
         self.inflight[engine.spec.logical] += waiter.weight
         self.dispatched_total += 1
         return Lease(engine, waiter.weight, time.monotonic())
@@ -174,7 +189,7 @@ class Dispatcher:
         self.wake()
 
     def status(self):
-        return {"freeze_depth": self.freeze_depth, "max_queue": self.max_queue,
+        return {"policy": self.policy, "freeze_depth": self.freeze_depth, "max_queue": self.max_queue,
                 "queue_length": len(self._waiters), "queued_total": self.queued_total,
                 "dispatched_total": self.dispatched_total, "rejected": dict(self.rejected),
                 "engines": {logical: {"slots": self.slots[logical], "inflight": self.inflight[logical]}

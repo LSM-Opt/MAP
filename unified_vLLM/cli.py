@@ -24,6 +24,7 @@ from hetero_runtime.online import OnlineRuntime, engine_slots
 from hetero_runtime.plan import prepare_plan
 from hetero_runtime.processes import bind_listener
 from hetero_runtime.profiler import profile_engine
+from .dispatch import POLICIES, Dispatcher
 from .server import create_app
 
 
@@ -121,6 +122,22 @@ def selection_from(args):
     if args.objective == "all":
         return None
     return {**objective_options(args), "profiles": load_profiles(args.cost_profiles) if args.cost_profiles else []}
+
+
+def add_routing_arguments(command):
+    group = command.add_argument_group("요청 배정 (요청마다 엔진 선택)")
+    group.add_argument("--policy", choices=POLICIES, default="round_robin",
+                       help="자리가 있는 엔진이 여럿일 때 고르는 기준. round_robin: 차례대로, "
+                            "least_load: 진행 중인 요청이 가장 적은 엔진 (기본: round_robin)")
+    group.add_argument("--freeze-depth", type=int, default=0, metavar="N",
+                       help="동시 처리 수를 넘어 엔진에 미리 넘기는 요청 수. 0: 자리가 날 때 배정(기본), -1: 도착 즉시 배정")
+    group.add_argument("--max-queue", type=int, default=1024, metavar="N",
+                       help="기다릴 수 있는 요청 수. 넘으면 503 queue_full (기본: 1024)")
+
+
+def make_dispatcher(args, runtime):
+    return Dispatcher(runtime, policy=args.policy, freeze_depth=None if args.freeze_depth < 0 else args.freeze_depth,
+                      max_queue=args.max_queue)
 
 
 def run_cost(args):
@@ -261,6 +278,7 @@ def main(argv=None):
     serve.add_argument("--port", type=int, default=8000)
     serve.add_argument("--startup-timeout", type=float, default=300)
     serve.add_argument("--request-timeout", type=float, default=600)
+    add_routing_arguments(serve)
     for command in (plan_command, serve):
         add_objective_arguments(command, "all")
         command.add_argument("--cost-profiles", metavar="PATH",
@@ -312,6 +330,8 @@ def main(argv=None):
             return 0 if result.ready else 1
         if not 0 < args.port < 65536 or args.startup_timeout <= 0 or args.request_timeout <= 0 or not all(math.isfinite(v) for v in (args.startup_timeout, args.request_timeout)):
             parser.error("port는 1~65535, timeout은 양수여야 합니다.")
+        if args.freeze_depth < -1 or args.max_queue < 0:
+            parser.error("--freeze-depth는 -1 이상, --max-queue는 0 이상이어야 합니다.")
         listener = bind_listener(args.host, args.port)
         plan = prepare_plan(args.model, args.config, args.idx, selection=selection_from(args))
         runtime = OnlineRuntime(plan, args.startup_timeout, selector=RoundRobinSelector())
@@ -320,9 +340,10 @@ def main(argv=None):
             raise KeyboardInterrupt
 
         previous_sigterm = signal.signal(signal.SIGTERM, terminate)
-        app = create_app(runtime, args.request_timeout)
-        logging.info("online address=http://%s:%s model=%s idx=%s (준비 완료 후 요청 처리)",
-                     args.host, args.port, args.model, args.idx)
+        dispatcher = make_dispatcher(args, runtime)
+        app = create_app(runtime, args.request_timeout, dispatcher)
+        logging.info("online address=http://%s:%s model=%s idx=%s policy=%s slots=%s (준비 완료 후 요청 처리)",
+                     args.host, args.port, args.model, args.idx, dispatcher.policy, dispatcher.slots)
         server = ManagedServer(uvicorn.Config(app, host=args.host, port=args.port, log_level="info"), runtime)
         server.run(sockets=[listener])
         return 0 if server.started else 1

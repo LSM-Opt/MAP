@@ -191,8 +191,17 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await self.rejected(queue.acquire(), "routing_error", 500)
         self.assertEqual(name(await queue.acquire()), "GPU0")
 
+    async def test_least_load_picks_the_engine_with_the_fewest_requests(self):
+        queue = self.queue(Engine("GPU0"), Engine("NPU0"), policy="least_load")
+        leases = [await queue.acquire() for _ in range(4)]
+        self.assertEqual([name(lease) for lease in leases], ["GPU0", "NPU0", "GPU0", "NPU0"])
+        queue.release(leases[1])
+        queue.release(leases[3])
+        self.assertEqual([name(await queue.acquire()) for _ in range(2)], ["NPU0", "NPU0"])
+        self.assertEqual(queue.status()["policy"], "least_load")
+
     async def test_invalid_settings_are_rejected(self):
-        for options in ({"freeze_depth": -1}, {"freeze_depth": 1.5}, {"max_queue": -1}):
+        for options in ({"policy": "unknown"}, {"freeze_depth": -1}, {"freeze_depth": 1.5}, {"max_queue": -1}):
             with self.subTest(options=options), self.assertRaises(ValueError):
                 self.queue(Engine("GPU0"), **options)
 
