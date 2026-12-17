@@ -133,11 +133,19 @@ def add_routing_arguments(command):
                        help="동시 처리 수를 넘어 엔진에 미리 넘기는 요청 수. 0: 자리가 날 때 배정(기본), -1: 도착 즉시 배정")
     group.add_argument("--max-queue", type=int, default=1024, metavar="N",
                        help="기다릴 수 있는 요청 수. 넘으면 503 queue_full (기본: 1024)")
+    group.add_argument("--decision-log", metavar="FILE",
+                       help="끝난 요청마다 고른 엔진과 이유, 측정값을 한 줄씩 덧붙일 JSONL 파일 (요청 내용은 쓰지 않음)")
 
 
 def make_dispatcher(args, runtime):
+    if args.decision_log:
+        try:
+            open(args.decision_log, "a", encoding="utf-8").close()
+        except OSError as exc:
+            raise ConfigurationError(f"배정 기록 파일에 쓸 수 없습니다: {exc}", stage="config",
+                                     action="--decision-log에 쓸 수 있는 경로를 지정하세요.") from exc
     return Dispatcher(runtime, policy=args.policy, freeze_depth=None if args.freeze_depth < 0 else args.freeze_depth,
-                      max_queue=args.max_queue)
+                      max_queue=args.max_queue, decision_log=args.decision_log)
 
 
 def run_cost(args):

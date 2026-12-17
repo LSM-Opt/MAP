@@ -9,11 +9,14 @@ When several engines have room, the policy chooses:
 
 - ``round_robin``: each in turn
 - ``least_load``: the one with the fewest sequences in progress, equal ones in turn
+
+Each choice is kept with its reason and, at the end of the request, with what was measured.
 """
 
 import asyncio
 import collections
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+import json
 import logging
 import math
 import time
@@ -29,6 +32,8 @@ DEFAULT_SLOTS = 256
 # A waiting request looks at its deadline, its client and the state of the engines at least
 # this often.
 POLL_SECONDS = 1.0
+# Finished requests kept for /scheduler/decisions.
+HISTORY = 200
 
 
 class DispatchError(Exception):
@@ -46,6 +51,8 @@ class Lease:
     engine: object
     weight: int
     dispatched_at: float
+    request: dict = field(default_factory=dict)
+    decision: dict = field(default_factory=dict)
     queue_s: float = 0.0
     released: bool = False
 
@@ -54,11 +61,13 @@ class Lease:
 class _Waiter:
     candidates: list
     weight: int
+    request: dict
     future: asyncio.Future
 
 
 class Dispatcher:
-    def __init__(self, runtime, *, policy="round_robin", freeze_depth=0, max_queue=1024):
+    def __init__(self, runtime, *, policy="round_robin", freeze_depth=0, max_queue=1024, decision_log=None):
+        """``decision_log`` is a JSONL file that gets one line per finished request."""
         if policy not in POLICIES:
             raise ValueError(f"알 수 없는 배정 정책: {policy}. 사용 가능: {', '.join(POLICIES)}")
         if freeze_depth is not None and (type(freeze_depth) is not int or freeze_depth < 0):
@@ -74,6 +83,8 @@ class Dispatcher:
         self.dispatched_total = 0
         self.queued_total = 0
         self.rejected = collections.Counter()
+        self.recent = collections.deque(maxlen=HISTORY)
+        self.decision_log = decision_log
         self._waiters = []
 
     def limit(self, engine):
@@ -86,8 +97,9 @@ class Dispatcher:
         self.rejected[code] += 1
         return DispatchError(message, code, status)
 
-    async def acquire(self, candidates=None, timeout=None, *, weight=1, disconnected=None):
+    async def acquire(self, candidates=None, timeout=None, *, request=None, weight=1, disconnected=None):
         """Waits for room on one of ``candidates`` (default: all engines) and returns the lease.
+        ``request`` describes the request for the decision record, at least its ``request_id``.
         ``weight`` is the number of sequences the request starts. ``disconnected`` is an async
         function that tells whether the client has gone; its request then leaves the queue.
         """
@@ -96,7 +108,7 @@ class Dispatcher:
                       if self.limit(engine) >= weight]
         if not candidates:
             raise self._reject("이 요청이 만드는 시퀀스 수를 한 번에 처리할 엔진이 없습니다.", "no_capable_engine", 400)
-        waiter = _Waiter(candidates, weight, asyncio.get_running_loop().create_future())
+        waiter = _Waiter(candidates, weight, request or {}, asyncio.get_running_loop().create_future())
         self._waiters.append(waiter)
         self.wake()
         try:
@@ -138,7 +150,7 @@ class Dispatcher:
         if not waiter.future.done():
             waiter.future.cancel()
         elif not waiter.future.cancelled() and waiter.future.exception() is None:
-            self.release(waiter.future.result())
+            self.release(waiter.future.result(), status="cancelled")
         self.wake()  # an engine may have been kept for this request
 
     def wake(self):
@@ -169,24 +181,45 @@ class Dispatcher:
                 waiter.future.set_exception(self._reject(str(exc), "routing_error", 500))
 
     def _choose(self, available):
+        """One of the engines with room, and why."""
+        reason = "next_in_turn"
         if self.policy == "least_load":
             fewest = min(self.inflight[engine.spec.logical] for engine in available)
             available = [engine for engine in available if self.inflight[engine.spec.logical] == fewest]
-        return self.runtime.select(available)
+            reason = "fewest_in_progress"
+        engine = self.runtime.select(available)
+        return engine, {"reason": reason, "engine": engine.spec.logical,
+                        "candidates": [item.spec.logical for item in available], "inflight": dict(self.inflight)}
 
     def _bind(self, waiter, available):
-        engine = self._choose(available)
+        engine, decision = self._choose(available)
         self.inflight[engine.spec.logical] += waiter.weight
         self.dispatched_total += 1
-        return Lease(engine, waiter.weight, time.monotonic())
+        return Lease(engine, waiter.weight, time.monotonic(), waiter.request, decision)
 
-    def release(self, lease):
-        """Returns the slots. Safe to call twice."""
+    def release(self, lease, *, completed=False, status=None, observed=None):
+        """Returns the slots and records the request. ``observed`` is what was measured
+        (metering.ResponseMeter.report). Safe to call twice.
+        """
         if lease.released:
             return
         lease.released = True
         self.inflight[lease.engine.spec.logical] -= lease.weight
+        self._record({"request_id": lease.request.get("request_id"), "engine": lease.engine.spec.logical,
+                      "queue_s": lease.queue_s, "completed": completed, "status": status,
+                      "observed": observed, "decision": lease.decision})
         self.wake()
+
+    def _record(self, record):
+        self.recent.append(record)
+        if self.decision_log is None:
+            return
+        try:
+            with open(self.decision_log, "a", encoding="utf-8") as stream:
+                stream.write(json.dumps({"time": time.time(), "policy": self.policy, **record}, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            logger.warning("decision log stopped: %s", exc)
+            self.decision_log = None
 
     def status(self):
         return {"policy": self.policy, "freeze_depth": self.freeze_depth, "max_queue": self.max_queue,

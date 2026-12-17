@@ -2,6 +2,7 @@
 
 import io
 import logging
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -48,6 +49,11 @@ class ServeCommandTests(unittest.TestCase):
         for arguments in (("--policy", "unknown"), ("--freeze-depth", "-2"), ("--max-queue", "-1")):
             with self.subTest(arguments=arguments):
                 self.refused(*arguments)
+
+    def test_a_decision_log_that_cannot_be_written_is_refused(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.assertEqual(self.serve("--decision-log", f"{folder}/log.jsonl").decision_log, f"{folder}/log.jsonl")
+            self.assertEqual(self.serve("--decision-log", f"{folder}/missing/log.jsonl"), 1)
 
 
 if __name__ == "__main__":

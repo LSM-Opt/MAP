@@ -92,10 +92,12 @@ class GatewayTests(unittest.TestCase):
         with gateway(self, runtime, lambda request: httpx.Response(200, stream=Broken())) as client:
             for stream in (False, True):
                 with self.subTest(stream=stream), self.assertLogs(server.logger, "WARNING"):
+                    recent = client.app.state.dispatcher.recent
                     response = client.post("/v1/completions", json={**PROMPT, "stream": stream})
                     self.assertEqual(response.status_code, 200 if stream else 502)
                     self.assertIn("backend_error", response.text)
                     self.assertEqual(client.app.state.dispatcher.inflight, IDLE)
+                    self.assertEqual((recent[-1]["completed"], recent[-1]["status"]), (False, "backend_error"))
         self.assertEqual(runtime.completed, IDLE)
 
     def test_a_stream_that_never_starts_returns_the_slot(self):
@@ -129,6 +131,45 @@ class GatewayTests(unittest.TestCase):
                     await reply(scope, receive, send)
             self.assertTrue(body.closed)
             self.assertEqual(app.state.dispatcher.inflight, IDLE)
+            self.assertEqual([item["status"] for item in app.state.dispatcher.recent], ["cancelled"])
+        asyncio.run(scenario())
+
+    def test_decisions_can_be_looked_up_by_request_id(self):
+        seen = []
+
+        def handler(request):
+            seen.append(request.headers["x-request-id"])
+            return httpx.Response(200, json={"choices": [], "usage": {"completion_tokens": 3}})
+        with gateway(self, boards(), handler) as client:
+            response = client.post("/v1/completions", json=PROMPT, headers={"x-request-id": "job-1"})
+            self.assertEqual(json.loads(response.headers["x-unified-vllm-route"]),
+                             {"policy": "round_robin", "engine": "NPU0", "reason": "next_in_turn"})
+            other = client.post("/v1/completions", json=PROMPT, headers={"x-request-id": "not usable!"})
+            answer = client.get("/scheduler/decisions").json()
+            self.assertEqual(client.app.state.dispatcher.status()["policy"], answer["policy"])
+            first, second = answer["decisions"]
+        self.assertEqual((first["request_id"], first["engine"], first["status"]), ("job-1", "NPU0", 200))
+        self.assertEqual(first["observed"]["output_tokens"], 3)
+        self.assertNotIn("hello", json.dumps(answer))  # no request content
+        self.assertEqual(seen, ["job-1", second["request_id"]])  # the engine log shows the same IDs
+        self.assertRegex(other.headers["x-request-id"], "^[0-9a-f]{32}$")
+
+    def test_equal_ids_in_progress_are_told_apart(self):
+        async def scenario():
+            app, both, seen = server.create_app(boards()), asyncio.Event(), []
+
+            async def handler(request):
+                seen.append(request.headers["x-request-id"])
+                if len(seen) == 2:
+                    both.set()
+                await asyncio.wait_for(both.wait(), 5)
+                return httpx.Response(200, json={})
+            async with (REAL_CLIENT(transport=httpx.MockTransport(handler)) as app.state.client,
+                        REAL_CLIENT(transport=httpx.ASGITransport(app), base_url="http://gateway") as client):
+                await asyncio.gather(*(client.post("/v1/completions", json=PROMPT, headers={"x-request-id": "same"})
+                                       for _ in range(2)))
+            self.assertEqual(seen[0], "same")
+            self.assertRegex(seen[1], "^same-[0-9a-f]{8}$")
         asyncio.run(scenario())
 
     def test_a_request_counts_for_the_sequences_it_starts(self):
@@ -179,6 +220,7 @@ class DisconnectTests(unittest.IsolatedAsyncioTestCase):
             response = await asyncio.wait_for(endpoint(Request(scope, receive)), 5)
         self.assertEqual((response.status_code, cancelled.is_set()), (499, True))
         self.assertEqual(app.state.dispatcher.inflight, IDLE)
+        self.assertEqual(app.state.dispatcher.recent[-1]["status"], "client_disconnected")
 
     async def test_an_answer_that_arrives_during_the_check_is_closed(self):
         answer, arrived = httpx.Response(200, content=b"x"), asyncio.Event()

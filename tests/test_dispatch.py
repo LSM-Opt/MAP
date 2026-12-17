@@ -3,6 +3,9 @@ is used; no server or accelerator is started.
 """
 
 import asyncio
+import json
+from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -182,6 +185,26 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
         queue.release(lease)
         queue.release(lease)
         self.assertEqual(queue.inflight, {"GPU0": 1})
+
+    async def test_a_finished_request_is_recorded_with_the_reason(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "decisions.jsonl"
+            queue = self.queue(Engine("GPU0"), Engine("NPU0"), policy="least_load", decision_log=str(log))
+            await queue.acquire()
+            lease = await queue.acquire(request={"request_id": "r1"})
+            queue.release(lease, completed=True, status=200, observed={"output_tokens": 7})
+            record, = queue.recent
+            self.assertEqual(record["decision"], {"reason": "fewest_in_progress", "engine": "NPU0", "candidates": ["NPU0"],
+                                                  "inflight": {"GPU0": 1, "NPU0": 0}})
+            self.assertEqual([record[key] for key in ("request_id", "engine", "completed", "status", "observed")],
+                             ["r1", "NPU0", True, 200, {"output_tokens": 7}])
+            line = json.loads(log.read_text())
+            self.assertEqual((line["policy"], line["request_id"]), ("least_load", "r1"))
+            # A full disk or a removed folder must not stop the gateway.
+            queue.decision_log = folder
+            with self.assertLogs(dispatch.logger, "WARNING"):
+                queue.release(await queue.acquire())
+            self.assertIsNone(queue.decision_log)
 
     async def test_a_failed_choice_ends_only_that_request(self):
         queue = self.queue(Engine("GPU0", 1))

@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import time
+import uuid
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -53,14 +54,15 @@ def api_error(message, status=400, code="invalid_request_error"):
     return JSONResponse({"error": {"message": message, "type": code, "code": code}}, status_code=status)
 
 
+def ascii_header(value):
+    # Headers are encoded as ASCII JSON so that non-ASCII product names are passed safely.
+    return json.dumps(value, ensure_ascii=True, separators=(",", ":"))
+
+
 def device_headers(engines, profile):
-    # The header is encoded as ASCII JSON so that non-ASCII product names are passed safely.
     # The JSON/SSE body is kept as is, and the engine actually selected is reported even under
     # concurrent requests.
-    return {"x-unified-vllm-devices": json.dumps(
-        [engine_device_info(engine.spec, profile) for engine in engines],
-        ensure_ascii=True, separators=(",", ":"),
-    )}
+    return {"x-unified-vllm-devices": ascii_header([engine_device_info(engine.spec, profile) for engine in engines])}
 
 
 def is_chat(path):
@@ -114,6 +116,23 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
     app = FastAPI(title="unified_vLLM prototype", lifespan=lifespan)
     app.state.dispatcher = dispatcher
     progress = RequestProgress(active_ttl=request_timeout * 2 + 60)
+
+    active = set()
+
+    def tracking_id(request):
+        """The ID of a request in the records and in the log of its engine: the X-Request-Id of the
+        caller if it is usable, made unique among the requests in progress.
+        """
+        given = request.headers.get("x-request-id", "")
+        if re.fullmatch(r"[A-Za-z0-9._-]{1,64}", given) is None:
+            return uuid.uuid4().hex
+        return given if given not in active else f"{given}-{uuid.uuid4().hex[:8]}"
+
+    @app.get("/scheduler/decisions")
+    async def decisions():
+        """The latest finished requests: the engine, why it was chosen and what was measured."""
+        return JSONResponse({"policy": dispatcher.policy, "decisions": list(dispatcher.recent)},
+                            headers={"cache-control": "no-store"})
 
     @app.get("/requests/{request_id}/progress")
     async def request_progress(request_id: str):
@@ -199,16 +218,20 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
         weight = sequence_count(body, path)
         queued = 0.0
         prefill = transfer = None
+        track_id = tracking_id(request)
+        active.add(track_id)
+        route = {"request_id": track_id}
 
         async def acquire(candidates):
             nonlocal queued
-            lease = await dispatcher.acquire(candidates, request_timeout, weight=weight,
+            lease = await dispatcher.acquire(candidates, request_timeout, request=route, weight=weight,
                                              disconnected=request.is_disconnected)
             queued += lease.queue_s
             return lease
 
         def response_headers(*engines):
-            return {**device_headers(engines, runtime.plan.profile), "x-unified-vllm-queue-seconds": f"{queued:.6f}"}
+            return {**device_headers(engines, runtime.plan.profile), "x-unified-vllm-queue-seconds": f"{queued:.6f}",
+                    "x-request-id": track_id}
 
         # The prefill slot is taken, used and returned before a decode slot is asked for.
         lease = None
@@ -217,10 +240,16 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
                 prefill_request = prefill_body(body)
                 held = await acquire([item for item in runtime.engines if item.spec.role == "prefill"])
                 prefill = held.engine
+                status = "cancelled"
                 try:
-                    pre = await client.post(prefill.url + path, headers=prefill.headers, json=prefill_request)
+                    pre = await client.post(prefill.url + path, headers={**prefill.headers, "x-request-id": track_id},
+                                            json=prefill_request)
+                    status = pre.status_code
+                except httpx.HTTPError:
+                    status = "backend_error"
+                    raise
                 finally:
-                    dispatcher.release(held)
+                    dispatcher.release(held, completed=status == 200, status=status)
                 if pre.status_code >= 400:
                     return Response(pre.content, status_code=pre.status_code, media_type="application/json",
                                     headers=response_headers(prefill))
@@ -238,20 +267,23 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             return api_error(str(exc), 502, "backend_error")
         finally:
             if lease is None:
+                active.discard(track_id)
                 progress.finish(request_id)
         selected = lease.engine
 
-        def finish():
+        def finish(status, completed=False, observed=None):
             """Every path below ends here exactly once and returns the slot."""
+            active.discard(track_id)
             progress.finish(request_id)
-            dispatcher.release(lease)
+            dispatcher.release(lease, completed=completed, status=status, observed=observed)
 
         try:
             if prefill is not None:
                 logger.info("pd transfer prefill=%s decode=%s remote_engine=%s blocks=%s",
                             prefill.spec.logical, selected.spec.logical, transfer["remote_engine_id"],
                             sum(len(group) for group in transfer["remote_block_ids"]))
-            outgoing = client.build_request("POST", selected.url + path, headers=selected.headers, json=body)
+            outgoing = client.build_request("POST", selected.url + path, json=body,
+                                            headers={**selected.headers, "x-request-id": track_id})
             if prefill is not None:
                 # NIXL fetches the KV inside the Decode engine. Here only the entry into the
                 # transfer stage is reported.
@@ -260,19 +292,19 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             upstream = (await client.send(outgoing, stream=True) if body.get("stream")
                         else await send_unless_disconnected(request, client, outgoing))
         except ClientDisconnected:
-            finish()
+            finish("client_disconnected")
             logger.info("online request cancelled device=%s (client disconnected)", selected.spec.logical)
             return Response(status_code=499)
         except (httpx.HTTPError, ValueError) as exc:
-            finish()
+            finish("backend_error")
             return api_error(str(exc), 502, "backend_error")
         except BaseException:
-            finish()
+            finish("cancelled")
             raise
 
         meter = ResponseMeter()
 
-        async def close(completed):
+        async def close(completed, status):
             """Closes the upstream response, so that vLLM cancels a request still in progress, and
             then returns the slot.
             """
@@ -282,10 +314,10 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             except Exception:
                 logger.warning("closing the response of %s failed", selected.spec.logical, exc_info=True)
             finally:
-                finish()
+                measured = meter.report(lease.dispatched_at, time.monotonic(), weight)
+                finish(status, completed, measured)
                 if completed:
                     runtime.completed[selected.spec.logical] += 1
-                measured = meter.report(lease.dispatched_at, time.monotonic(), weight)
                 logger.info("online request device=%s completed=%s queue_seconds=%.3f elapsed_seconds=%.3f "
                             "ttft_s=%s tpot_s=%s prompt_tokens=%s output_tokens=%s", selected.spec.logical, completed,
                             queued, time.perf_counter() - started,
@@ -293,36 +325,42 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
                             measured["prompt_tokens"], measured["output_tokens"])
 
         headers = {**response_headers(*([prefill] if prefill is not None else []), selected),
-                   "content-type": upstream.headers.get("content-type", "application/json")}
+                   "content-type": upstream.headers.get("content-type", "application/json"),
+                   "x-unified-vllm-route": ascii_header({"policy": dispatcher.policy, "engine": selected.spec.logical,
+                                                         "reason": lease.decision["reason"]})}
         if not body.get("stream") or upstream.status_code >= 400:
-            completed = False
+            completed, status = False, "cancelled"
             try:
                 content = await upstream.aread()
-                completed = upstream.status_code < 400
+                completed, status = upstream.status_code < 400, upstream.status_code
                 meter.reply(content)
             except httpx.HTTPError as exc:
+                status = "backend_error"
                 return api_error(str(exc), 502, "backend_error")
             finally:
-                await close(completed)
+                await close(completed, status)
             return Response(content, status_code=upstream.status_code, headers=headers)
 
-        exhausted = False
+        exhausted = failed = False
 
         async def stream():
-            nonlocal exhausted
+            nonlocal exhausted, failed
             try:
                 async for chunk in upstream.aiter_bytes():
                     meter.feed(chunk, time.monotonic())
                     yield chunk
                 exhausted = True
             except httpx.HTTPError as exc:
+                failed = True
                 # Once the SSE headers are sent, the HTTP status cannot be changed.
                 payload = {"error": {"message": str(exc), "type": "backend_error"}}
                 yield ("data: " + json.dumps(payload) + "\n\n").encode()
 
         async def finalize(sent):
             # An engine that fails after the headers says so in the stream and still ends it normally.
-            await close(sent and exhausted and meter.done and not meter.error)
+            completed = sent and exhausted and meter.done and not meter.error
+            broken = failed or meter.error or (exhausted and not meter.done)
+            await close(completed, upstream.status_code if completed else "backend_error" if broken else "cancelled")
 
         return GatewayStream(stream(), finalize=finalize, status_code=upstream.status_code,
                              headers={**headers, "cache-control": "no-cache", "x-accel-buffering": "no"})
