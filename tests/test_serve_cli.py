@@ -9,7 +9,9 @@ from unittest.mock import patch
 
 from unified_vLLM import cli
 
-from gateway_fakes import MODEL, Engine, runtime_of
+from unified_vLLM.policy import ProfilePolicy
+
+from gateway_fakes import MODEL, Engine, measured, runtime_of
 
 
 class ServeCommandTests(unittest.TestCase):
@@ -46,9 +48,30 @@ class ServeCommandTests(unittest.TestCase):
         self.assertIsNone(self.serve("--freeze-depth", "-1").freeze_depth)
 
     def test_invalid_options_stop_before_anything_starts(self):
-        for arguments in (("--policy", "unknown"), ("--freeze-depth", "-2"), ("--max-queue", "-1")):
+        for arguments in (("--policy", "unknown"), ("--freeze-depth", "-2"), ("--max-queue", "-1"), ("--default-max-tokens", "0"),
+                          ("--slo-class", "chat=500:30"), ("--calibrate",),
+                          ("--policy", "slo_energy", "--slo-class", "chat=500")):
             with self.subTest(arguments=arguments):
                 self.refused(*arguments)
+
+    def test_a_policy_that_predicts_gets_the_profiles_and_targets(self):
+        profiles = [measured(engine) for engine in self.runtime.engines]
+        with patch.object(cli, "load_profiles", return_value=profiles):
+            queue = self.serve("--policy", "slo_energy", "--cost-profiles", "measured", "--slo-ttft-ms", "400", "--calibrate",
+                               "--slo-class", "chat=500:30", "--slo-class", "batch=-:-", "--default-max-tokens", "64")
+        self.assertIsInstance(queue.predictor, ProfilePolicy)
+        self.assertEqual(queue.policy, "slo_energy")
+        described = queue.predictor.describe()
+        self.assertEqual((described["slo"], described["classes"]),
+                         ({"ttft_s": 0.4}, {"chat": {"ttft_s": 0.5, "tpot_s": 0.03}, "batch": {}}))
+        self.assertEqual((described["default_max_tokens"], described["calibrate"]), (64, True))
+        self.assertEqual({name: profile["slots"] for name, profile in queue.predictor.profiles.items()}, {"GPU0": 8, "NPU0": 4})
+
+    def test_a_policy_that_predicts_needs_a_profile_of_every_engine(self):
+        with patch.object(cli, "load_profiles", return_value=[measured(self.runtime.engines[0])]):
+            self.assertEqual(self.serve("--policy", "earliest_finish", "--cost-profiles", "measured"), 1)
+        self.assertEqual(self.serve("--policy", "earliest_finish"), 1)
+        self.assertEqual(self.applications, [])
 
     def test_a_decision_log_that_cannot_be_written_is_refused(self):
         with tempfile.TemporaryDirectory() as folder:

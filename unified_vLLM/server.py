@@ -77,6 +77,33 @@ def sequence_count(body, path):
     return (n if type(n) is int and n > 0 else 1) * (len(prompt) if several else 1)
 
 
+async def count_input_tokens(client, runtime, body, path):
+    """Length of the longest prompt and how it was found: token IDs are counted, text is counted by
+    ``/tokenize`` of a ready engine. If that fails the length is estimated as characters / 4.
+    """
+    prompts = [None] if is_chat(path) else body["prompt"]
+    if not isinstance(prompts, list) or all(type(item) is int for item in prompts):
+        prompts = [prompts]
+    if all(isinstance(prompt, list) for prompt in prompts):
+        return max(1, *map(len, prompts)), "token_ids"
+    engine = next((item for item in runtime.engines if item.ready()), None)
+    counts = []
+    try:
+        for prompt in prompts if engine is not None else []:
+            text = {"messages": body["messages"], "add_generation_prompt": True} if is_chat(path) else {"prompt": prompt}
+            response = await client.post(engine.url + "/tokenize", headers=engine.headers, timeout=5,
+                                         json={"model": runtime.plan.model, **text})
+            response.raise_for_status()
+            counts.append(int(response.json()["count"]))
+        if counts:
+            return max(counts), "tokenize"
+    except (httpx.HTTPError, ValueError, KeyError, TypeError):
+        logger.warning("counting the input tokens failed; using an estimate", exc_info=True)
+    texts = ([str(message.get("content")) if isinstance(message, dict) else "" for message in body["messages"]]
+             if is_chat(path) else prompts)
+    return max(1, (sum(map(len, texts)) if is_chat(path) else max(map(len, texts))) // 4), "characters"
+
+
 async def send_unless_disconnected(request, client, outgoing):
     """Sends a request that the engine answers only when generation ends. If the client goes away
     in the meantime the call is cancelled, so the engine stops and its slot becomes free.
@@ -178,6 +205,7 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
     async def completion(request: Request):
+        arrival = time.monotonic()
         if not runtime.serving():
             return api_error("요청을 처리할 준비된 엔진이 없습니다.", 503, "not_ready")
         try:
@@ -200,6 +228,16 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
         elif not isinstance(body.get("prompt"), (str, list)):
             return api_error("prompt가 필요합니다.")
 
+        max_tokens = body.get("max_completion_tokens") if is_chat(path) else None
+        max_tokens = body.get("max_tokens") if max_tokens is None else max_tokens
+        slo_class = request.headers.get("x-unified-vllm-slo-class")
+        if dispatcher.predictor is not None:
+            if max_tokens is not None and (type(max_tokens) is not int or max_tokens < 1):
+                return api_error("max_tokens는 1 이상의 정수여야 합니다.")
+            if slo_class is not None and slo_class not in dispatcher.predictor.classes:
+                return api_error(f"알 수 없는 요청 등급입니다. 사용 가능: {sorted(dispatcher.predictor.classes)}",
+                                 400, "unknown_slo_class")
+
         request_id = None
         if runtime.plan.profile.pd_disaggregation:
             request_id = request.headers.get("x-unified-vllm-request-id")
@@ -220,7 +258,7 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
         prefill = transfer = None
         track_id = tracking_id(request)
         active.add(track_id)
-        route = {"request_id": track_id}
+        route = {"request_id": track_id, "arrival": arrival, "max_tokens": max_tokens, "slo_class": slo_class}
 
         async def acquire(candidates):
             nonlocal queued
@@ -236,6 +274,8 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
         # The prefill slot is taken, used and returned before a decode slot is asked for.
         lease = None
         try:
+            if dispatcher.predictor is not None:
+                route["input_tokens"], route["token_source"] = await count_input_tokens(client, runtime, body, path)
             if runtime.plan.profile.pd_disaggregation:
                 prefill_request = prefill_body(body)
                 held = await acquire([item for item in runtime.engines if item.spec.role == "prefill"])
@@ -326,8 +366,12 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
 
         headers = {**response_headers(*([prefill] if prefill is not None else []), selected),
                    "content-type": upstream.headers.get("content-type", "application/json"),
-                   "x-unified-vllm-route": ascii_header({"policy": dispatcher.policy, "engine": selected.spec.logical,
-                                                         "reason": lease.decision["reason"]})}
+                   "x-unified-vllm-route": ascii_header({
+                       "policy": dispatcher.policy,
+                       **{key: lease.decision[key] for key in ("engine", "reason", "slo_class", "predicted")
+                          if key in lease.decision}})}
+        if "token_source" in route:
+            headers["x-unified-vllm-input-tokens"] = f"{route['input_tokens']}:{route['token_source']}"
         if not body.get("stream") or upstream.status_code >= 400:
             completed, status = False, "cancelled"
             try:
@@ -348,6 +392,8 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             try:
                 async for chunk in upstream.aiter_bytes():
                     meter.feed(chunk, time.monotonic())
+                    if meter.first is not None:
+                        dispatcher.first_token(lease)
                     yield chunk
                 exhausted = True
             except httpx.HTTPError as exc:

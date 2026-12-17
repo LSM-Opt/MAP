@@ -206,8 +206,10 @@ class BatchEngineTests(unittest.TestCase):
                 self.assertAlmostEqual(both["finish"]["running"] - alone, delay)
 
     def test_prefill_time_is_interpolated(self):
-        for tokens, seconds in ((50, 0.01), (100, 0.02), (550, 0.11), (1000, 0.2), (1900, 0.38)):
+        for tokens, seconds in ((1, 0.02), (100, 0.02), (550, 0.11), (1000, 0.2), (1900, 0.38)):
             self.assertAlmostEqual(self.engine.prefill_s(tokens), seconds)
+        single = BatchEngine(batch_profile(prefill={"points": [[100, 0.02]]}))
+        self.assertEqual([single.prefill_s(tokens) for tokens in (50, 200)], [0.02, 0.04])
 
     def test_energy_above_idle_follows_busy_time_and_level(self):
         single = self.engine.run([job("a", 100, 11)], 0.0)
@@ -360,6 +362,20 @@ class BatchRouterTests(unittest.TestCase):
         self.assertEqual(record["samples"], 30)
         self.assertAlmostEqual(record["ttft_ratio"], 2.0)
         self.assertLess(record["service_abs_error_s"], 0.01)  # the corrected predictions are right
+
+    def test_a_slow_first_token_does_not_stretch_the_predicted_wait(self):
+        router = self.router("earliest_finish", calibrate=True)
+        _, rows, _ = router.select(request("a"), 0.0, allowed={"NPU0"})
+        # The prompt took ten times as long as predicted and the whole request 1.2 times.
+        router.complete("NPU0", "a", 2.0, observed={"ttft_s": 10 * rows[0]["ttft_s"], "service_s": 1.2 * rows[0]["service_s"]})
+        for index in range(4):
+            router.select(request(f"b{index}", arrival=10.0), 10.0, allowed={"NPU0"})
+        _, rows, _ = router.select(request("waits", arrival=10.0), 10.0, allowed={"NPU0"})
+        self.assertGreater(rows[0]["wait_s"], 1.0)
+        self.assertAlmostEqual(rows[0]["ttft_s"], 1.2 * rows[0]["wait_s"] + 10 * 0.03)
+        # This one waited for the others, so its late first token does not change the ratio again.
+        router.complete("NPU0", "waits", 15.0, observed={"ttft_s": 9.0, "service_s": 10.0})
+        self.assertAlmostEqual(router.calibration["NPU0"]["ttft_ratio"], 10.0)
 
     def test_without_calibration_predictions_stay_the_same(self):
         router = self.router("earliest_finish")

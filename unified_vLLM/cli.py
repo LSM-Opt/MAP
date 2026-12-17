@@ -24,7 +24,8 @@ from hetero_runtime.online import OnlineRuntime, engine_slots
 from hetero_runtime.plan import prepare_plan
 from hetero_runtime.processes import bind_listener
 from hetero_runtime.profiler import profile_engine
-from .dispatch import POLICIES, Dispatcher
+from .dispatch import POLICIES, Dispatcher, slots_of
+from .policy import PROFILE_POLICIES, ProfilePolicy, engine_profiles, parse_slo_class
 from .server import create_app
 
 
@@ -109,11 +110,14 @@ def add_objective_arguments(command, default_objective):
     group.add_argument("--min-accuracy", type=ratio, help="기준 모델과의 토큰 일치율 하한 (0~1). 측정값이 없는 장치도 제외")
 
 
+def slo_targets(args):
+    return {name: value / 1000 for name, value in (("ttft_s", args.slo_ttft_ms), ("tpot_s", args.slo_tpot_ms))
+            if value is not None}
+
+
 def objective_options(args):
     """The options of cost.evaluate chosen on the command line."""
-    slo = {name: value / 1000 for name, value in (("ttft_s", args.slo_ttft_ms), ("tpot_s", args.slo_tpot_ms))
-           if value is not None}
-    return {"objective": args.objective, "workload": parse_workload(args.workload), "slo": slo,
+    return {"objective": args.objective, "workload": parse_workload(args.workload), "slo": slo_targets(args),
             "min_accuracy": args.min_accuracy}
 
 
@@ -124,11 +128,26 @@ def selection_from(args):
     return {**objective_options(args), "profiles": load_profiles(args.cost_profiles) if args.cost_profiles else []}
 
 
+def slo_class(value):
+    try:
+        return parse_slo_class(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from exc
+
+
 def add_routing_arguments(command):
     group = command.add_argument_group("요청 배정 (요청마다 엔진 선택)")
-    group.add_argument("--policy", choices=POLICIES, default="round_robin",
+    group.add_argument("--policy", choices=POLICIES + PROFILE_POLICIES, default="round_robin",
                        help="자리가 있는 엔진이 여럿일 때 고르는 기준. round_robin: 차례대로, "
-                            "least_load: 진행 중인 요청이 가장 적은 엔진 (기본: round_robin)")
+                            "least_load: 진행 중인 요청이 가장 적은 엔진, earliest_finish: 가장 먼저 끝날 것으로 예측한 엔진, "
+                            "slo_energy: 시간 목표를 지키면서 에너지가 가장 적게 드는 엔진. 뒤의 둘은 모든 엔진의 "
+                            "비용 프로파일이 필요하고 목표는 --slo-ttft-ms, --slo-tpot-ms입니다. (기본: round_robin)")
+    group.add_argument("--slo-class", action="append", default=[], type=slo_class, metavar="NAME=TTFT_MS:TPOT_MS",
+                       help="요청 헤더 x-unified-vllm-slo-class로 고르는 시간 목표. '-'는 제한 없음 "
+                            "(예: chat=500:30, batch=-:-, 여러 번 가능)")
+    group.add_argument("--default-max-tokens", type=int, default=256, metavar="N",
+                       help="max_tokens가 없는 요청의 출력 길이로 예측에 쓸 값 (기본: 256)")
+    group.add_argument("--calibrate", action="store_true", help="끝난 요청의 실측값으로 이후 예측을 보정")
     group.add_argument("--freeze-depth", type=int, default=0, metavar="N",
                        help="동시 처리 수를 넘어 엔진에 미리 넘기는 요청 수. 0: 자리가 날 때 배정(기본), -1: 도착 즉시 배정")
     group.add_argument("--max-queue", type=int, default=1024, metavar="N",
@@ -137,14 +156,24 @@ def add_routing_arguments(command):
                        help="끝난 요청마다 고른 엔진과 이유, 측정값을 한 줄씩 덧붙일 JSONL 파일 (요청 내용은 쓰지 않음)")
 
 
-def make_dispatcher(args, runtime):
+def routing_policy(args, plan, runtime):
+    """The policy name, or a policy object for the policies that predict from cost profiles."""
+    if args.policy not in PROFILE_POLICIES:
+        return args.policy
+    slots = {engine.spec.logical: slots_of(engine) for engine in runtime.engines}
+    profiles = engine_profiles(plan, slots, load_profiles(args.cost_profiles) if args.cost_profiles else [])
+    return ProfilePolicy(args.policy, profiles, slo=slo_targets(args), classes=dict(args.slo_class),
+                         default_max_tokens=args.default_max_tokens, calibrate=args.calibrate)
+
+
+def make_dispatcher(args, plan, runtime):
     if args.decision_log:
         try:
             open(args.decision_log, "a", encoding="utf-8").close()
         except OSError as exc:
             raise ConfigurationError(f"배정 기록 파일에 쓸 수 없습니다: {exc}", stage="config",
                                      action="--decision-log에 쓸 수 있는 경로를 지정하세요.") from exc
-    return Dispatcher(runtime, policy=args.policy, freeze_depth=None if args.freeze_depth < 0 else args.freeze_depth,
+    return Dispatcher(runtime, policy=routing_policy(args, plan, runtime), freeze_depth=None if args.freeze_depth < 0 else args.freeze_depth,
                       max_queue=args.max_queue, decision_log=args.decision_log)
 
 
@@ -290,7 +319,7 @@ def main(argv=None):
     for command in (plan_command, serve):
         add_objective_arguments(command, "all")
         command.add_argument("--cost-profiles", metavar="PATH",
-                             help="objective가 all이 아닐 때 장치를 고르는 데 쓸 profile 결과 파일 또는 디렉터리. "
+                             help="장치 선택(--objective)과 예측 기반 요청 배정(serve --policy)에 쓸 profile 결과 파일 또는 디렉터리. "
                                   "산출물에 기록된 측정값은 주지 않아도 씁니다.")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -338,8 +367,10 @@ def main(argv=None):
             return 0 if result.ready else 1
         if not 0 < args.port < 65536 or args.startup_timeout <= 0 or args.request_timeout <= 0 or not all(math.isfinite(v) for v in (args.startup_timeout, args.request_timeout)):
             parser.error("port는 1~65535, timeout은 양수여야 합니다.")
-        if args.freeze_depth < -1 or args.max_queue < 0:
-            parser.error("--freeze-depth는 -1 이상, --max-queue는 0 이상이어야 합니다.")
+        if args.freeze_depth < -1 or args.max_queue < 0 or args.default_max_tokens < 1:
+            parser.error("--freeze-depth는 -1 이상, --max-queue는 0 이상, --default-max-tokens는 1 이상이어야 합니다.")
+        if args.policy not in PROFILE_POLICIES and (args.slo_class or args.calibrate):
+            parser.error(f"--slo-class와 --calibrate는 예측 기반 정책({', '.join(PROFILE_POLICIES)})에서만 씁니다.")
         listener = bind_listener(args.host, args.port)
         plan = prepare_plan(args.model, args.config, args.idx, selection=selection_from(args))
         runtime = OnlineRuntime(plan, args.startup_timeout, selector=RoundRobinSelector())
@@ -348,7 +379,7 @@ def main(argv=None):
             raise KeyboardInterrupt
 
         previous_sigterm = signal.signal(signal.SIGTERM, terminate)
-        dispatcher = make_dispatcher(args, runtime)
+        dispatcher = make_dispatcher(args, plan, runtime)
         app = create_app(runtime, args.request_timeout, dispatcher)
         logging.info("online address=http://%s:%s model=%s idx=%s policy=%s slots=%s (준비 완료 후 요청 처리)",
                      args.host, args.port, args.model, args.idx, dispatcher.policy, dispatcher.slots)

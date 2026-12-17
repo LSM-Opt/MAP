@@ -129,9 +129,14 @@ class BatchEngine:
             self.extra_w = {key: max(float(value) - float(idle), 0.0) for key, value in active.items()}
 
     def prefill_s(self, tokens):
-        """Linear interpolation between measured prompt lengths; proportional outside one point."""
+        """Linear interpolation between measured prompt lengths. A shorter prompt takes as long as the
+        shortest measured one, since mostly the fixed cost of a step is left. With a single point a
+        longer prompt takes proportionally longer.
+        """
         points = self.points
-        if len(points) == 1 or tokens <= points[0][0]:
+        if tokens <= points[0][0]:
+            return points[0][1]
+        if len(points) == 1:
             return points[0][1] * tokens / points[0][0]
         for (left, low), (right, high) in zip(points, points[1:]):
             if tokens <= right:
@@ -310,7 +315,9 @@ class Router:
                 if seen is None or expected <= 0:
                     continue
                 # The ratio belongs to the model itself, not to a prediction that was already corrected.
-                record[f"{key}_ratio"] += weight * (seen / predicted[f"model_{key}_s"] - record[f"{key}_ratio"])
+                # A first token that mostly waited for other requests says little about its own prompt.
+                if key != "ttft" or predicted["model_wait_s"] <= predicted["model_ttft_s"]:
+                    record[f"{key}_ratio"] += weight * (seen / predicted[f"model_{key}_s"] - record[f"{key}_ratio"])
                 record[f"{key}_abs_error_s"] += weight * (abs(seen - expected) - record[f"{key}_abs_error_s"])
 
     def _slo(self, request):
@@ -356,18 +363,22 @@ class Router:
         first, end = after["first"][job["id"]], after["finish"][job["id"]]
         ratios = self.calibration[engine] if self.calibrate else {"ttft_ratio": 1.0, "service_ratio": 1.0}
         waited = max(0.0, now - request.arrival_s)
-        model_first, model_service = first - now + model.overhead_s, end - now + model.overhead_s
-        to_first, service = model_first * ratios["ttft_ratio"], model_service * ratios["service_ratio"]
+        wait = max(0.0, first - now - model.prefill_s(request.input_tokens))
+        model_first, model_service = first - now - wait + model.overhead_s, end - now + model.overhead_s
+        # The wait depends on how fast the other requests are served, not on the prompt of this one.
+        to_first = wait * ratios["service_ratio"] + model_first * ratios["ttft_ratio"]
+        service = model_service * ratios["service_ratio"]
         tpot = (end - first) * ratios["service_ratio"] / (request.max_tokens - 1) if request.max_tokens > 1 else 0.0
         energy = None if after["energy_j"] is None else after["energy_j"] - before["energy_j"]
         harmed = self._violations(model, jobs, after) - self._violations(model, jobs, before)
-        return {"engine": engine, "queued": len(jobs), "wait_s": max(0.0, first - now - model.prefill_s(request.input_tokens)),
+        return {"engine": engine, "queued": len(jobs), "wait_s": wait,
                 "ttft_s": waited + to_first, "tpot_s": tpot, "finish_s": now + service, "service_s": service,
                 "estimated_incremental_j": energy,
                 "meets_slo": waited + to_first <= slo["ttft_s"] and tpot <= slo["tpot_s"],
                 "model": "batch", "slots": model.slots, "harmed": len(harmed),
                 "_job": {**job, "predicted": {"ttft_s": to_first, "service_s": service,
-                                              "model_ttft_s": model_first, "model_service_s": model_service}}}
+                                              "model_wait_s": wait, "model_ttft_s": model_first,
+                                              "model_service_s": model_service}}}
 
     def candidates(self, request, now, allowed=None):
         candidates = []
