@@ -19,6 +19,7 @@ import anyio
 from hetero_runtime.errors import UnifiedVLLMError
 from hetero_runtime.online import engine_device_info
 from .dispatch import Dispatcher, DispatchError
+from .metering import ResponseMeter
 from .pd import prefill_body, validate_transfer
 from .progress import RequestProgress
 
@@ -269,6 +270,8 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             finish()
             raise
 
+        meter = ResponseMeter()
+
         async def close(completed):
             """Closes the upstream response, so that vLLM cancels a request still in progress, and
             then returns the slot.
@@ -282,8 +285,12 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
                 finish()
                 if completed:
                     runtime.completed[selected.spec.logical] += 1
-                logger.info("online request device=%s completed=%s queue_seconds=%.3f elapsed_seconds=%.3f",
-                            selected.spec.logical, completed, queued, time.perf_counter() - started)
+                measured = meter.report(lease.dispatched_at, time.monotonic(), weight)
+                logger.info("online request device=%s completed=%s queue_seconds=%.3f elapsed_seconds=%.3f "
+                            "ttft_s=%s tpot_s=%s prompt_tokens=%s output_tokens=%s", selected.spec.logical, completed,
+                            queued, time.perf_counter() - started,
+                            *(None if measured[key] is None else round(measured[key], 4) for key in ("ttft_s", "tpot_s")),
+                            measured["prompt_tokens"], measured["output_tokens"])
 
         headers = {**response_headers(*([prefill] if prefill is not None else []), selected),
                    "content-type": upstream.headers.get("content-type", "application/json")}
@@ -292,6 +299,7 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             try:
                 content = await upstream.aread()
                 completed = upstream.status_code < 400
+                meter.reply(content)
             except httpx.HTTPError as exc:
                 return api_error(str(exc), 502, "backend_error")
             finally:
@@ -304,6 +312,7 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
             nonlocal exhausted
             try:
                 async for chunk in upstream.aiter_bytes():
+                    meter.feed(chunk, time.monotonic())
                     yield chunk
                 exhausted = True
             except httpx.HTTPError as exc:
@@ -312,7 +321,8 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
                 yield ("data: " + json.dumps(payload) + "\n\n").encode()
 
         async def finalize(sent):
-            await close(sent and exhausted)
+            # An engine that fails after the headers says so in the stream and still ends it normally.
+            await close(sent and exhausted and meter.done and not meter.error)
 
         return GatewayStream(stream(), finalize=finalize, status_code=upstream.status_code,
                              headers={**headers, "cache-control": "no-cache", "x-accel-buffering": "no"})

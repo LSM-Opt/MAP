@@ -55,6 +55,20 @@ class GatewayTests(unittest.TestCase):
             self.assertEqual(client.app.state.dispatcher.inflight, IDLE)
         self.assertEqual(runtime.completed, {"NPU0": 1, "NPU1": 0})
 
+    def test_a_stream_that_reports_an_error_or_has_no_end_is_not_completed(self):
+        for text in ('data: {"error":{"message":"device lost"}}\n\ndata: [DONE]\n\n', 'data: {"choices":[{"text":"a"}]}\n\n'):
+            runtime = boards()
+            with self.subTest(text), gateway(self, runtime, lambda request: httpx.Response(200, text=text, headers=SSE)) as client:
+                self.assertEqual(client.post("/v1/completions", json={**PROMPT, "stream": True}).text, text)
+                self.assertEqual((client.app.state.dispatcher.inflight, runtime.completed), (IDLE, IDLE))
+
+    def test_the_log_shows_the_measured_request(self):
+        answer = {"choices": [{"text": "ok"}], "usage": {"prompt_tokens": 5, "completion_tokens": 9}}
+        with gateway(self, boards(), lambda request: httpx.Response(200, json=answer)) as client:
+            with self.assertLogs(server.logger, "INFO") as logs:
+                client.post("/v1/completions", json=PROMPT)
+        self.assertIn("prompt_tokens=5 output_tokens=9", logs.output[-1])
+
     def test_an_engine_that_cannot_be_reached_returns_the_slot(self):
         runtime = boards()
 
