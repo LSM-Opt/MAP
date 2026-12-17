@@ -44,13 +44,14 @@ The package version in the source is **0.1.0**. The implementation provides a su
 - **Device discovery:** Queries `nvidia-smi`, `mobilint-cli`, and `rbln-smi` (`rbln-stat` on older Rebellions drivers), reporting devices and probe failures without loading a model.
 - **Automatic or explicit device selection:** Uses discovered, eligible devices by default (`--idx auto`), or a numbered YAML profile (`--idx N`). Automatic selection checks device availability and required NPU model mappings/artifacts; it does not predict memory fit or guarantee successful startup.
 - **Process isolation:** Starts one engine process per selected device. The parent process does not import vLLM, PyTorch, or vendor accelerator libraries. Engine Python paths are configured per vendor; multiple device processes can share the same environment.
+- **Request routing:** Queues requests in the gateway and assigns each one to an engine with room, by turn, load, measured pace, or predicted time and energy (`serve --policy`). See the [request routing guide](docs/request-routing.md).
 - **HTTP gateway:** Exposes completion, chat completion, model listing, health, status, and per-engine metrics endpoints. Completion responses include the selected devices in `x-unified-vllm-devices`.
 - **Offline text generation:** Provides `LLM.generate()` and a limited `SamplingParams` class. Prompts in a Python list are processed sequentially and returned in input order.
 - **Model conversion:** Rewrites, compiles, validates, and registers models for NPUs with `compile`, `validate-artifact`, and `artifacts`, and serves only registered builds that passed validation on a board. See the [model conversion guide](docs/conversion.md).
 - **Cost model:** Measures speed and board energy per device with `profile`, compares devices with `cost`, and can start only the device that fits an objective with `plan` and `serve --objective`. See the [cost model and scheduling guide](docs/cost-and-scheduling.md).
 - **NVIDIA prefill/decode (P/D):** Supports an explicit two-GPU profile using vLLM's `NixlConnector`. Automatic selection never enables P/D.
 
-In ordinary serving, each request goes to one engine using round-robin selection. The `least_load`, `earliest_finish`, `slo_energy`, and `live_load` policies work in the [offline simulator](docs/cost-and-scheduling.md#simulate-request-routing) only; they are not connected to the CLI or `LLM` inference paths.
+In ordinary serving, each request goes to one engine: round-robin by default, or by the policy chosen with `--policy`. `LLM` always uses round-robin. The `live_load` policy works in the [offline simulator](docs/cost-and-scheduling.md#simulate-request-routing) only.
 
 ## Requirements
 
@@ -180,6 +181,8 @@ Optional serving flags include `--config PATH`, `--startup-timeout SECONDS` (def
 
 By default `serve` starts every usable device. Use `--objective` with measured profiles to start only the best one for your requests; `unified_vllm plan` shows the configuration without starting an engine. See the [cost model and scheduling guide](docs/cost-and-scheduling.md).
 
+With several engines, `--policy` decides which one gets a request, for example `--policy least_load`. Requests wait in the gateway until an engine has room. See the [request routing guide](docs/request-routing.md).
+
 All selected engines must finish startup before the gateway serves requests. If an independent engine fails later, requests go to the remaining ones; a P/D profile needs a ready engine for both stages. `/status` then reports `"ready": false` and names the failed engine in `unavailable`. There is no automatic restart, and a request that was running on the failed engine is not retried.
 
 In another terminal:
@@ -206,9 +209,10 @@ The request's `model` must match the public identifier passed to `serve`. Chat r
 | `GET /v1/models` | Lists the single public model while requests can be served; otherwise returns `503`. |
 | `GET /health`, `GET /status` | Actively checks backend health and returns engine details; `200` while requests can be served, otherwise `503`. |
 | `GET /metrics/{logical}` | Forwards one engine's `/metrics`, for example `/metrics/GPU0`. |
+| `GET /scheduler/decisions` | Returns the latest finished requests with the chosen engine, the reason, and the measured times. |
 | `GET /requests/{request_id}/progress` | Returns an opt-in P/D progress record, or `404` when absent or expired. |
 
-For forwarded completions, `x-unified-vllm-devices` contains an ASCII JSON array with logical device name, physical identifier, configured and detected product names, vendor, and role. A normal response reports one engine; a P/D response normally reports both stages. A prefill error reports the prefill engine. Gateway-generated errors may omit this header.
+For forwarded completions, `x-unified-vllm-devices` contains an ASCII JSON array with logical device name, physical identifier, configured and detected product names, vendor, and role. A normal response reports one engine; a P/D response normally reports both stages. A prefill error reports the prefill engine. Gateway-generated errors may omit this header. The [request routing guide](docs/request-routing.md#4-check-the-decisions) describes the headers about waiting and routing.
 
 The public gateway implements no authentication, TLS, or rate limiting. Its default binding is `127.0.0.1`. Provide appropriate access controls before exposing it beyond a trusted host; backend API keys protect the internal engine connections only.
 
@@ -295,7 +299,8 @@ MAP/
 │   └── conversion_*.json     # Build and validation examples
 ├── docs/
 │   ├── conversion.md, conversion.ko.md
-│   └── cost-and-scheduling.md, cost-and-scheduling.ko.md
+│   ├── cost-and-scheduling.md, cost-and-scheduling.ko.md
+│   └── request-routing.md, request-routing.ko.md
 ├── tests/                    # Unit tests; no accelerator needed
 ├── tools/
 │   ├── all-smi-npu/          # all-smi NPU patch, build.sh, LICENSE.all-smi
@@ -303,6 +308,7 @@ MAP/
 └── unified_vLLM/
     ├── __init__.py, __main__.py
     ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
+    ├── dispatch.py, policy.py, metering.py  # Queue, routing policies, request measurement
     ├── hetero-runtime/       # Installed as hetero_runtime
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py

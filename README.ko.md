@@ -44,13 +44,14 @@ MAP는 LSM-Opt 파이프라인의 **첫 번째 단계**로서, 이후 연산 그
 - **장치 탐색:** `nvidia-smi`, `mobilint-cli`, `rbln-smi`(구버전 Rebellions 드라이버에서는 `rbln-stat`)를 조회해 모델을 올리지 않고 장치와 조회 실패를 보고합니다.
 - **자동 또는 명시적 장치 선택:** 기본값(`--idx auto`)은 탐색된 장치 중 사용 가능한 장치를 씁니다. 번호가 붙은 YAML 프로파일(`--idx N`)을 지정할 수도 있습니다. 자동 선택은 장치 사용 가능 여부와 NPU에 필요한 모델 매핑·산출물을 확인하지만, 메모리에 들어가는지 예측하거나 기동 성공을 보장하지는 않습니다.
 - **프로세스 격리:** 선택한 장치마다 엔진 프로세스를 하나씩 띄웁니다. 부모 프로세스는 vLLM, PyTorch, 벤더 가속기 라이브러리를 import하지 않습니다. 엔진 Python 경로는 벤더별로 설정하며, 여러 장치 프로세스가 같은 환경을 공유할 수 있습니다.
+- **요청 배정:** 요청을 게이트웨이에서 줄 세우고 자리가 있는 엔진에 배정합니다. 순서, 부하, 측정한 속도, 예측한 시간과 에너지 중 기준을 고를 수 있습니다(`serve --policy`). [요청 배정 안내](docs/request-routing.ko.md)를 보세요.
 - **HTTP 게이트웨이:** completion, chat completion, 모델 목록, health, status, 엔진별 metrics 엔드포인트를 제공합니다. completion 응답의 `x-unified-vllm-devices`에 선택된 장치가 들어갑니다.
 - **오프라인 텍스트 생성:** `LLM.generate()`와 기능을 줄인 `SamplingParams` 클래스를 제공합니다. Python 리스트로 준 프롬프트는 순서대로 처리하고 입력 순서대로 돌려줍니다.
 - **모델 변환:** `compile`, `validate-artifact`, `artifacts` 명령으로 NPU용 모델을 변환·컴파일·검증·등록하고, 보드 검증을 통과한 등록 산출물만 서빙합니다. [모델 변환 안내](docs/conversion.ko.md)를 보세요.
 - **비용 모델:** `profile`로 장치별 속도와 보드 에너지를 측정하고 `cost`로 비교합니다. `plan`과 `serve`에 `--objective`를 지정하면 목표에 맞는 장치만 띄울 수 있습니다. [비용 모델과 스케줄링 안내](docs/cost-and-scheduling.ko.md)를 보세요.
 - **NVIDIA 프리필/디코드(P/D):** vLLM의 `NixlConnector`를 쓰는 GPU 두 장짜리 프로파일을 명시적으로 지정할 때만 지원합니다. 자동 선택은 P/D를 켜지 않습니다.
 
-일반 서빙에서는 라운드로빈으로 각 요청을 엔진 하나에 보냅니다. `least_load`, `earliest_finish`, `slo_energy`, `live_load` 정책은 [오프라인 시뮬레이터](docs/cost-and-scheduling.ko.md#요청-배정-시뮬레이션)에서만 동작하며, CLI나 `LLM` 추론 경로에는 연결되어 있지 않습니다.
+일반 서빙에서는 각 요청을 엔진 하나에 보냅니다. 기본은 라운드로빈이고 `--policy`로 다른 기준을 고를 수 있습니다. `LLM`은 항상 라운드로빈을 씁니다. `live_load` 정책은 [오프라인 시뮬레이터](docs/cost-and-scheduling.ko.md#요청-배정-시뮬레이션)에서만 동작합니다.
 
 ## 요구 사항
 
@@ -180,6 +181,8 @@ unified_vllm serve --model Qwen/Qwen3-0.6B --idx 4
 
 `serve`는 기본적으로 쓸 수 있는 장치를 모두 띄웁니다. 측정한 프로파일과 `--objective`를 지정하면 요청에 가장 알맞은 장치만 띄웁니다. `unified_vllm plan`은 엔진을 띄우지 않고 구성을 보여 줍니다. [비용 모델과 스케줄링 안내](docs/cost-and-scheduling.ko.md)를 보세요.
 
+엔진이 여러 개이면 `--policy`로 요청을 보낼 엔진을 고르는 기준을 정합니다. 예: `--policy least_load`. 요청은 엔진에 자리가 날 때까지 게이트웨이에서 기다립니다. [요청 배정 안내](docs/request-routing.ko.md)를 보세요.
+
 게이트웨이는 선택된 엔진이 모두 기동을 마친 뒤에 요청을 받습니다. 운영 중에 독립 엔진 하나가 실패하면 남은 엔진이 요청을 처리합니다. P/D 프로파일은 두 단계에 모두 준비된 엔진이 있어야 합니다. 이때 `/status`는 `"ready": false`와 함께 실패한 엔진을 `unavailable`에 표시합니다. 엔진을 자동으로 재시작하지 않으며, 실패한 엔진에서 처리 중이던 요청을 다시 시도하지도 않습니다.
 
 다른 터미널에서:
@@ -206,9 +209,10 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | `GET /v1/models` | 요청을 처리할 수 있으면 공개 모델 하나를 보여 주고, 아니면 `503`을 돌려줍니다. |
 | `GET /health`, `GET /status` | 백엔드 상태를 직접 확인하고 엔진 정보를 돌려줍니다. 요청을 처리할 수 있으면 `200`, 아니면 `503`입니다. |
 | `GET /metrics/{logical}` | 엔진 하나의 `/metrics`를 전달합니다. 예: `/metrics/GPU0`. |
+| `GET /scheduler/decisions` | 최근에 끝난 요청마다 고른 엔진과 이유, 측정한 시간을 돌려줍니다. |
 | `GET /requests/{request_id}/progress` | 요청 시 지정한 P/D 진행 기록을 돌려주고, 없거나 만료되었으면 `404`입니다. |
 
-전달된 completion의 `x-unified-vllm-devices`에는 논리 장치 이름, 물리 식별자, 설정된 제품명과 탐색된 제품명, 벤더, 역할을 담은 ASCII JSON 배열이 들어갑니다. 일반 응답은 엔진 하나를, P/D 응답은 보통 두 단계를 모두 보고합니다. 프리필 오류는 프리필 엔진을 보고합니다. 게이트웨이가 만든 오류에는 이 헤더가 없을 수 있습니다.
+전달된 completion의 `x-unified-vllm-devices`에는 논리 장치 이름, 물리 식별자, 설정된 제품명과 탐색된 제품명, 벤더, 역할을 담은 ASCII JSON 배열이 들어갑니다. 일반 응답은 엔진 하나를, P/D 응답은 보통 두 단계를 모두 보고합니다. 프리필 오류는 프리필 엔진을 보고합니다. 게이트웨이가 만든 오류에는 이 헤더가 없을 수 있습니다. 대기와 배정에 관한 헤더는 [요청 배정 안내](docs/request-routing.ko.md#4-배정-결과-확인하기)에 있습니다.
 
 공개 게이트웨이에는 인증, TLS, 요청 속도 제한이 없습니다. 기본 바인딩 주소는 `127.0.0.1`입니다. 신뢰하는 호스트 밖으로 노출하기 전에 적절한 접근 통제를 두세요. 백엔드 API 키는 내부 엔진 연결만 보호합니다.
 
@@ -295,7 +299,8 @@ MAP/
 │   └── conversion_*.json     # 빌드·검증 예시
 ├── docs/
 │   ├── conversion.md, conversion.ko.md
-│   └── cost-and-scheduling.md, cost-and-scheduling.ko.md
+│   ├── cost-and-scheduling.md, cost-and-scheduling.ko.md
+│   └── request-routing.md, request-routing.ko.md
 ├── tests/                    # 단위 테스트. 가속기 불필요
 ├── tools/
 │   ├── all-smi-npu/          # all-smi NPU 패치, build.sh, LICENSE.all-smi
@@ -303,6 +308,7 @@ MAP/
 └── unified_vLLM/
     ├── __init__.py, __main__.py
     ├── cli.py, server.py, llm.py, outputs.py, pd.py, progress.py, all_smi.py
+    ├── dispatch.py, policy.py, metering.py  # 대기열, 배정 정책, 요청 측정
     ├── hetero-runtime/       # hetero_runtime으로 설치
     │   ├── pyproject.toml
     │   ├── config.py, devices.py, local_setup.py, plan.py

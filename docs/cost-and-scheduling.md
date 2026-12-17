@@ -88,7 +88,7 @@ with LLM("Qwen/Qwen3-0.6B", selection=selection) as llm:
 - the physical board, not just the product name
 - the model, and the artifact ID or model path
 - the engine options and SDK versions
-- `OMP_NUM_THREADS` and `VLLM_RBLN_SAMPLER`
+- `OMP_NUM_THREADS` (4 for CA22 engines unless the shell sets it) and `VLLM_RBLN_SAMPLER`
 
 Devices without a match are listed in `excluded_without_profile`. If none is left, the command stops and asks for a measurement. Measure again after you change one of these.
 
@@ -100,7 +100,7 @@ For a compiled artifact pinned by ID, accuracy is the share of greedy tokens tha
 
 ## Simulate request routing
 
-The router in `hetero_scheduler` assigns every request separately. It works in the simulator only: **`serve` still uses round-robin**. The simulator compares policies on measured profiles without using a device:
+The router in `hetero_scheduler` assigns every request separately. `serve` uses it for the policies that predict; see the [request routing guide](request-routing.md). The simulator compares policies on measured profiles without using a device:
 
 ```python
 from hetero_runtime.cost import load_profiles, to_router_profile
@@ -121,7 +121,7 @@ for policy in ("round_robin", "slo_energy"):
 | `least_load` | The engine with the fewest requests |
 | `earliest_finish` | The engine predicted to finish it first |
 | `slo_energy` | The engine that needs the least extra energy while the new and the running requests meet their targets |
-| `live_load` | The least occupied engine that meets the targets |
+| `live_load` | The least occupied engine that meets the targets (simulator only) |
 
 `simulate_serving` needs profiles with a known number of slots, so set `max_num_seqs` for the engine or use `--concurrency N` when you measure. Measure with `--concurrency` enabled for a useful prediction; otherwise the model assumes that a batch does not slow the engine down. A single request may carry its own targets in `Request.slo`.
 

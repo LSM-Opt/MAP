@@ -88,7 +88,7 @@ with LLM("Qwen/Qwen3-0.6B", selection=selection) as llm:
 - 실제 보드. 제품명만 같아서는 안 됨
 - 모델, 그리고 산출물 ID 또는 모델 경로
 - 엔진 옵션과 SDK 버전
-- `OMP_NUM_THREADS`와 `VLLM_RBLN_SAMPLER`
+- `OMP_NUM_THREADS`(셸에서 지정하지 않으면 CA22 엔진은 4)와 `VLLM_RBLN_SAMPLER`
 
 맞는 측정값이 없는 장치는 `excluded_without_profile`에 표시됩니다. 남은 장치가 없으면 먼저 측정하라는 오류로 끝납니다. 위 항목을 바꿨다면 다시 측정하세요.
 
@@ -100,7 +100,7 @@ ID로 고정한 컴파일 산출물의 정확도는 [보드 검증](conversion.k
 
 ## 요청 배정 시뮬레이션
 
-`hetero_scheduler`의 라우터는 요청마다 엔진을 따로 고릅니다. 아직 시뮬레이터에서만 동작하며, **`serve`는 계속 라운드로빈을 사용합니다.** 시뮬레이터는 장치 없이 측정값만으로 정책을 비교합니다.
+`hetero_scheduler`의 라우터는 요청마다 엔진을 따로 고릅니다. `serve`의 예측 기반 정책도 이 라우터를 사용합니다. [요청 배정 안내](request-routing.ko.md)를 보세요. 시뮬레이터는 장치 없이 측정값만으로 정책을 비교합니다.
 
 ```python
 from hetero_runtime.cost import load_profiles, to_router_profile
@@ -121,7 +121,7 @@ for policy in ("round_robin", "slo_energy"):
 | `least_load` | 맡은 요청이 가장 적은 엔진 |
 | `earliest_finish` | 가장 먼저 끝낼 것으로 예측되는 엔진 |
 | `slo_energy` | 새 요청과 실행 중인 요청이 모두 시간 목표를 지키면서 추가 에너지가 가장 적은 엔진 |
-| `live_load` | 시간 목표를 지키는 엔진 중 가장 여유 있는 엔진 |
+| `live_load` | 시간 목표를 지키는 엔진 중 가장 여유 있는 엔진(시뮬레이터 전용) |
 
 `simulate_serving`에는 동시에 처리하는 요청 수(slots)가 기록된 프로파일이 필요합니다. 엔진에 `max_num_seqs`를 지정하거나 측정할 때 `--concurrency N`을 쓰세요. 동시 측정을 하지 않으면 요청이 늘어도 엔진이 느려지지 않는다고 가정하므로 예측이 부정확합니다. 요청마다 다른 시간 목표는 `Request.slo`에 지정합니다.
 
