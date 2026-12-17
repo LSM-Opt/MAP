@@ -180,7 +180,7 @@ unified_vllm serve --model Qwen/Qwen3-0.6B --idx 4
 
 `serve`는 기본적으로 쓸 수 있는 장치를 모두 띄웁니다. 측정한 프로파일과 `--objective`를 지정하면 요청에 가장 알맞은 장치만 띄웁니다. `unified_vllm plan`은 엔진을 띄우지 않고 구성을 보여 줍니다. [비용 모델과 스케줄링 안내](docs/cost-and-scheduling.ko.md)를 보세요.
 
-게이트웨이는 선택된 엔진이 모두 기동을 마친 뒤에 요청을 받습니다. 운영 중 completion 요청에는 선택된 엔진이 모두 준비되어 있어야 하며, 자동 재시작이나 다른 엔진으로의 재시도, 장치를 줄인 대체 서빙은 없습니다.
+게이트웨이는 선택된 엔진이 모두 기동을 마친 뒤에 요청을 받습니다. 운영 중에 독립 엔진 하나가 실패하면 남은 엔진이 요청을 처리합니다. P/D 프로파일은 두 단계에 모두 준비된 엔진이 있어야 합니다. 이때 `/status`는 `"ready": false`와 함께 실패한 엔진을 `unavailable`에 표시합니다. 엔진을 자동으로 재시작하지 않으며, 실패한 엔진에서 처리 중이던 요청을 다시 시도하지도 않습니다.
 
 다른 터미널에서:
 
@@ -203,8 +203,8 @@ curl http://127.0.0.1:8000/v1/chat/completions \
 | --- | --- |
 | `POST /v1/completions` | 텍스트 completion. 일반 모드는 요청 전체를 엔진 하나로 보냅니다. |
 | `POST /v1/chat/completions` | 백엔드의 chat template을 쓰는 chat completion. |
-| `GET /v1/models` | 모든 엔진이 준비되면 공개 모델 하나를 보여 주고, 아니면 `503`을 돌려줍니다. |
-| `GET /health`, `GET /status` | 백엔드 상태를 직접 확인하고 엔진 정보를 돌려줍니다. 모두 준비되면 `200`, 아니면 `503`입니다. |
+| `GET /v1/models` | 요청을 처리할 수 있으면 공개 모델 하나를 보여 주고, 아니면 `503`을 돌려줍니다. |
+| `GET /health`, `GET /status` | 백엔드 상태를 직접 확인하고 엔진 정보를 돌려줍니다. 요청을 처리할 수 있으면 `200`, 아니면 `503`입니다. |
 | `GET /metrics/{logical}` | 엔진 하나의 `/metrics`를 전달합니다. 예: `/metrics/GPU0`. |
 | `GET /requests/{request_id}/progress` | 요청 시 지정한 P/D 진행 기록을 돌려주고, 없거나 만료되었으면 `404`입니다. |
 

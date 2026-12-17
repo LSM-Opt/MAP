@@ -180,7 +180,7 @@ Optional serving flags include `--config PATH`, `--startup-timeout SECONDS` (def
 
 By default `serve` starts every usable device. Use `--objective` with measured profiles to start only the best one for your requests; `unified_vllm plan` shows the configuration without starting an engine. See the [cost model and scheduling guide](docs/cost-and-scheduling.md).
 
-All selected engines must finish startup before the gateway serves requests. During operation, completion requests require all selected engines to be ready; there is no automatic restart, retry on another engine, or reduced-device fallback.
+All selected engines must finish startup before the gateway serves requests. If an independent engine fails later, requests go to the remaining ones; a P/D profile needs a ready engine for both stages. `/status` then reports `"ready": false` and names the failed engine in `unavailable`. There is no automatic restart, and a request that was running on the failed engine is not retried.
 
 In another terminal:
 
@@ -203,8 +203,8 @@ The request's `model` must match the public identifier passed to `serve`. Chat r
 | --- | --- |
 | `POST /v1/completions` | Text completion; ordinary mode forwards the whole request to one engine. |
 | `POST /v1/chat/completions` | Chat completion using the backend's chat template. |
-| `GET /v1/models` | Lists the single public model when all engines are ready; otherwise returns `503`. |
-| `GET /health`, `GET /status` | Actively checks backend health and returns engine details; `200` when all are ready, otherwise `503`. |
+| `GET /v1/models` | Lists the single public model while requests can be served; otherwise returns `503`. |
+| `GET /health`, `GET /status` | Actively checks backend health and returns engine details; `200` while requests can be served, otherwise `503`. |
 | `GET /metrics/{logical}` | Forwards one engine's `/metrics`, for example `/metrics/GPU0`. |
 | `GET /requests/{request_id}/progress` | Returns an opt-in P/D progress record, or `404` when absent or expired. |
 

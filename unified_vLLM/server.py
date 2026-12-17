@@ -65,11 +65,13 @@ def create_app(runtime, request_timeout=600):
             for engine in runtime.engines:
                 await engine.check_health(app.state.client)
         snapshot = runtime.status()
-        return JSONResponse(snapshot, status_code=200 if snapshot["ready"] else 503)
+        # With a failed device among independent engines the gateway still serves: "ready" is then
+        # false and "unavailable" names the engine.
+        return JSONResponse(snapshot, status_code=200 if snapshot["serving"] else 503)
 
     @app.get("/v1/models")
     async def models():
-        if not runtime.ready():
+        if not runtime.serving():
             return api_error("모델이 준비되지 않았습니다.", 503, "not_ready")
         return {"object": "list", "data": [
             {"id": runtime.plan.model, "object": "model", "created": 0, "owned_by": "unified_vLLM"}
@@ -92,8 +94,8 @@ def create_app(runtime, request_timeout=600):
     @app.post("/v1/chat/completions")
     @app.post("/v1/completions")
     async def completion(request: Request):
-        if not runtime.ready():
-            return api_error("프로파일의 모든 엔진이 준비되어야 합니다.", 503, "not_ready")
+        if not runtime.serving():
+            return api_error("요청을 처리할 준비된 엔진이 없습니다.", 503, "not_ready")
         try:
             body = await request.json()
         except ValueError:
@@ -134,7 +136,7 @@ def create_app(runtime, request_timeout=600):
             # This selection runs without await, so the order is decided on a single event loop.
             selected = runtime.select()
             if runtime.plan.profile.pd_disaggregation:
-                prefill = next(item for item in runtime.engines if item.spec.role == "prefill")
+                prefill = runtime.select([item for item in runtime.engines if item.spec.role == "prefill"])
                 pre = await client.post(prefill.url + path, headers=prefill.headers, json=prefill_body(body))
                 if pre.status_code >= 400:
                     progress.finish(request_id)

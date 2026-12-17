@@ -236,25 +236,44 @@ class OnlineRuntime:
             engine.request_stop()
 
     def ready(self):
+        """Every engine of the profile is up."""
         return not self.closed and all(engine.ready() for engine in self.engines)
 
-    def select(self):
-        if not self.ready():
-            raise InferenceError("모든 프로파일 엔진이 준비되어야 합니다.", stage="readiness")
-        if self.plan.profile.pd_disaggregation:
-            return next(engine for engine in self.engines if engine.spec.role == "decode")
+    def serving(self):
+        """A request can be answered: every role of the profile (full, or prefill and decode) has a
+        ready engine. Independent engines keep serving when one of them fails.
+        """
+        if self.closed or not self.engines:
+            return False
+        roles = {engine.spec.role for engine in self.engines}
+        return all(any(engine.ready() for engine in self.engines if engine.spec.role == role) for role in roles)
+
+    def select(self, candidates=None):
+        """Picks one ready engine of ``candidates``. By default these are all engines, or the decode
+        engines of a P/D profile. An engine that is not ready is never picked.
+        """
+        if self.closed:
+            raise InferenceError("이미 종료한 런타임입니다.", stage="readiness")
+        if candidates is None:
+            candidates = [engine for engine in self.engines if engine.spec.role != "prefill"]
+        candidates = [engine for engine in candidates if engine.ready()]
+        if not candidates:
+            raise InferenceError("요청을 받을 준비된 엔진이 없습니다.", stage="readiness")
         if self.selector is not None:
-            selected = self.selector.select(self.engines)
-            if not any(selected is engine for engine in self.engines):
+            selected = self.selector.select(candidates)
+            if not any(selected is engine for engine in candidates):
                 raise InferenceError("정책이 후보에 없는 엔진을 선택했습니다.", stage="routing")
             return selected
-        engine = self.engines[self.next_engine % len(self.engines)]
+        engine = candidates[self.next_engine % len(candidates)]
         self.next_engine += 1
         return engine
 
     def status(self):
         return {
-            "ready": self.ready(), "model": self.plan.model,
+            # ready: all engines. serving: requests are answered, perhaps by fewer devices.
+            "ready": self.ready(), "serving": self.serving(),
+            "unavailable": [engine.spec.logical for engine in self.engines if not engine.ready()],
+            "model": self.plan.model,
             "idx": self.plan.profile.idx, "pd_disaggregation": self.plan.profile.pd_disaggregation,
             "engines": [
                 {**engine_device_info(engine.spec, self.plan.profile),
