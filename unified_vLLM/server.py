@@ -24,6 +24,13 @@ from .progress import RequestProgress
 
 logger = logging.getLogger(__name__)
 
+# How often the gateway looks whether the client of an unanswered request is still there.
+DISCONNECT_POLL_SECONDS = 0.5
+
+
+class ClientDisconnected(Exception):
+    pass
+
 
 class GatewayStream(StreamingResponse):
     """A stream that always calls ``finalize(sent)``, even if sending fails before it starts."""
@@ -65,6 +72,26 @@ def sequence_count(body, path):
     several = (not is_chat(path) and isinstance(prompt, list) and prompt
                and all(isinstance(item, (str, list)) for item in prompt))
     return (n if type(n) is int and n > 0 else 1) * (len(prompt) if several else 1)
+
+
+async def send_unless_disconnected(request, client, outgoing):
+    """Sends a request that the engine answers only when generation ends. If the client goes away
+    in the meantime the call is cancelled, so the engine stops and its slot becomes free.
+    """
+    task = asyncio.ensure_future(client.send(outgoing, stream=True))
+    try:
+        while not (await asyncio.wait([task], timeout=DISCONNECT_POLL_SECONDS))[0]:
+            if await request.is_disconnected():
+                raise ClientDisconnected
+        return task.result()
+    except BaseException:
+        task.cancel()
+        # The response may have arrived just now. Nobody else would close it.
+        with anyio.CancelScope(shield=True):
+            answer, = await asyncio.gather(task, return_exceptions=True)
+            if isinstance(answer, httpx.Response):
+                await answer.aclose()
+        raise
 
 
 def create_app(runtime, request_timeout=600, dispatcher=None):
@@ -174,7 +201,8 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
 
         async def acquire(candidates):
             nonlocal queued
-            lease = await dispatcher.acquire(candidates, request_timeout, weight=weight)
+            lease = await dispatcher.acquire(candidates, request_timeout, weight=weight,
+                                             disconnected=request.is_disconnected)
             queued += lease.queue_s
             return lease
 
@@ -227,7 +255,13 @@ def create_app(runtime, request_timeout=600, dispatcher=None):
                 # NIXL fetches the KV inside the Decode engine. Here only the entry into the
                 # transfer stage is reported.
                 progress.add(request_id, "kv_transfer_requested", connector="NIXL")
-            upstream = await client.send(outgoing, stream=True)
+            # A stream answers at once and ends with its connection.
+            upstream = (await client.send(outgoing, stream=True) if body.get("stream")
+                        else await send_unless_disconnected(request, client, outgoing))
+        except ClientDisconnected:
+            finish()
+            logger.info("online request cancelled device=%s (client disconnected)", selected.spec.logical)
+            return Response(status_code=499)
         except (httpx.HTTPError, ValueError) as exc:
             finish()
             return api_error(str(exc), 502, "backend_error")

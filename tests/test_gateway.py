@@ -5,6 +5,7 @@ are in-process HTTP handlers; no server or accelerator is started.
 import asyncio
 import json
 import unittest
+from unittest.mock import patch
 
 import httpx
 from starlette.requests import ClientDisconnect, Request
@@ -134,6 +135,68 @@ class GatewayTests(unittest.TestCase):
         with gateway(self, runtime, lambda request: httpx.Response(200, json={}), dispatcher=dispatcher) as client:
             response = client.post("/v1/completions", json=PROMPT)
             self.assertEqual((response.status_code, response.json()["error"]["code"]), (503, "queue_full"))
+
+
+class DisconnectTests(unittest.IsolatedAsyncioTestCase):
+    """A client that closes its connection before the engine has answered."""
+
+    def setUp(self):
+        patcher = patch.object(server, "DISCONNECT_POLL_SECONDS", 0.01)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    async def test_the_engine_request_is_cancelled_and_the_slot_returned(self):
+        app, cancelled = server.create_app(boards()), asyncio.Event()
+
+        async def handler(request):
+            self.assertEqual(app.state.dispatcher.inflight, {"NPU0": 1, "NPU1": 0})
+            try:
+                await asyncio.sleep(30)
+            except asyncio.CancelledError:
+                cancelled.set()
+                raise
+        messages = iter([{"type": "http.request", "body": json.dumps(PROMPT).encode()}])
+
+        async def receive():
+            return next(messages, {"type": "http.disconnect"})
+        scope = {"type": "http", "method": "POST", "path": "/v1/completions", "headers": [], "query_string": b""}
+        async with REAL_CLIENT(transport=httpx.MockTransport(handler)) as app.state.client:
+            endpoint = next(route.endpoint for route in app.routes if route.path == scope["path"])
+            response = await asyncio.wait_for(endpoint(Request(scope, receive)), 5)
+        self.assertEqual((response.status_code, cancelled.is_set()), (499, True))
+        self.assertEqual(app.state.dispatcher.inflight, IDLE)
+
+    async def test_an_answer_that_arrives_during_the_check_is_closed(self):
+        answer, arrived = httpx.Response(200, content=b"x"), asyncio.Event()
+        closed = []
+
+        class Client:
+            async def send(self, outgoing, stream):
+                await arrived.wait()
+                return answer
+
+        class Leaving:
+            async def is_disconnected(self):
+                arrived.set()
+                await asyncio.sleep(0.01)
+                return True
+
+        async def aclose():
+            closed.append(True)
+        with patch.object(answer, "aclose", aclose), self.assertRaises(server.ClientDisconnected):
+            await server.send_unless_disconnected(Leaving(), Client(), object())
+        self.assertEqual(closed, [True])
+
+    async def test_an_answer_for_a_present_client_is_returned(self):
+        class Client:
+            async def send(self, outgoing, stream):
+                await asyncio.sleep(0.03)
+                return "response"
+
+        class Present:
+            async def is_disconnected(self):
+                return False
+        self.assertEqual(await server.send_unless_disconnected(Present(), Client(), object()), "response")
 
 
 class SplitServingTests(unittest.TestCase):

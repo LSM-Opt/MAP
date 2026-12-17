@@ -155,6 +155,17 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             await self.rejected(task, "not_ready")
         self.assertEqual(queue.status()["queue_length"], 0)
 
+    async def test_a_client_that_left_takes_no_slot(self):
+        queue = self.queue(Engine("GPU0", 1))
+        holder = await queue.acquire()
+
+        async def gone():
+            return True
+        with patch.object(dispatch, "POLL_SECONDS", 0.01):
+            await self.rejected(queue.acquire(disconnected=gone), "client_disconnected", 499)
+        queue.release(holder)
+        self.assertEqual((queue.inflight, queue.status()["queue_length"]), ({"GPU0": 0}, 0))
+
     async def test_a_cancelled_request_returns_the_slot_it_was_just_given(self):
         queue = self.queue(Engine("GPU0", 1))
         holder = await queue.acquire()

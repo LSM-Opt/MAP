@@ -20,7 +20,8 @@ logger = logging.getLogger(__name__)
 
 # For an engine that does not say how many sequences it runs: the usual max_num_seqs of vLLM.
 DEFAULT_SLOTS = 256
-# A waiting request looks at its deadline and at the state of the engines at least this often.
+# A waiting request looks at its deadline, its client and the state of the engines at least
+# this often.
 POLL_SECONDS = 1.0
 
 
@@ -76,9 +77,10 @@ class Dispatcher:
         self.rejected[code] += 1
         return DispatchError(message, code, status)
 
-    async def acquire(self, candidates=None, timeout=None, *, weight=1):
+    async def acquire(self, candidates=None, timeout=None, *, weight=1, disconnected=None):
         """Waits for room on one of ``candidates`` (default: all engines) and returns the lease.
-        ``weight`` is the number of sequences the request starts.
+        ``weight`` is the number of sequences the request starts. ``disconnected`` is an async
+        function that tells whether the client has gone; its request then leaves the queue.
         """
         started = time.monotonic()
         candidates = [engine for engine in (self.runtime.engines if candidates is None else candidates)
@@ -94,7 +96,7 @@ class Dispatcher:
                 if len(self._waiters) > self.max_queue:
                     raise self._reject(f"대기열이 가득 찼습니다 (max_queue={self.max_queue}).", "queue_full")
                 self.queued_total += 1
-                await self._wait(waiter, math.inf if timeout is None else started + timeout)
+                await self._wait(waiter, math.inf if timeout is None else started + timeout, disconnected)
             lease = waiter.future.result()
         except BaseException:
             self._leave(waiter)
@@ -102,7 +104,7 @@ class Dispatcher:
         lease.queue_s = time.monotonic() - started
         return lease
 
-    async def _wait(self, waiter, deadline):
+    async def _wait(self, waiter, deadline, disconnected):
         while True:
             left = deadline - time.monotonic()
             if left <= 0:
@@ -113,6 +115,8 @@ class Dispatcher:
             if waiter.future.done():
                 return
             self._check_ready(waiter)
+            if disconnected is not None and await disconnected():
+                raise self._reject("클라이언트가 대기 중에 연결을 끊었습니다.", "client_disconnected", 499)
 
     def _check_ready(self, waiter):
         if not any(engine.ready() for engine in waiter.candidates):
