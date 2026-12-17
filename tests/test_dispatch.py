@@ -192,12 +192,12 @@ class DispatcherTests(unittest.IsolatedAsyncioTestCase):
             queue = self.queue(Engine("GPU0"), Engine("NPU0"), policy="least_load", decision_log=str(log))
             await queue.acquire()
             lease = await queue.acquire(request={"request_id": "r1"})
-            queue.release(lease, completed=True, status=200, observed={"output_tokens": 7})
+            queue.release(lease, completed=True, status=200, observed={"service_s": 1.4, "output_tokens": 7})
             record, = queue.recent
             self.assertEqual(record["decision"], {"reason": "fewest_in_progress", "engine": "NPU0", "candidates": ["NPU0"],
                                                   "inflight": {"GPU0": 1, "NPU0": 0}})
             self.assertEqual([record[key] for key in ("request_id", "engine", "completed", "status", "observed")],
-                             ["r1", "NPU0", True, 200, {"output_tokens": 7}])
+                             ["r1", "NPU0", True, 200, {"service_s": 1.4, "output_tokens": 7}])
             line = json.loads(log.read_text())
             self.assertEqual((line["policy"], line["request_id"]), ("least_load", "r1"))
             # A full disk or a removed folder must not stop the gateway.

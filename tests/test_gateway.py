@@ -42,7 +42,7 @@ class GatewayTests(unittest.TestCase):
                 self.assertEqual((response.status_code, response.json()["error"]["message"]), (422, "invalid prompt"))
                 self.assertGreaterEqual(float(response.headers["x-unified-vllm-queue-seconds"]), 0)
             dispatch = client.get("/status").json()["dispatch"]
-            self.assertEqual(dispatch["engines"], {name: {"slots": 4, "inflight": 0} for name in IDLE})
+            self.assertEqual(dispatch["engines"], {name: {"slots": 4, "inflight": 0, "s_per_token": None} for name in IDLE})
             self.assertEqual(dispatch["dispatched_total"], 2)
         self.assertEqual((hosts, runtime.completed), (["npu0", "npu1"], IDLE))
 

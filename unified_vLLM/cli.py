@@ -139,8 +139,9 @@ def add_routing_arguments(command):
     group = command.add_argument_group("요청 배정 (요청마다 엔진 선택)")
     group.add_argument("--policy", choices=POLICIES + PROFILE_POLICIES, default="round_robin",
                        help="자리가 있는 엔진이 여럿일 때 고르는 기준. round_robin: 차례대로, "
-                            "least_load: 진행 중인 요청이 가장 적은 엔진, earliest_finish: 가장 먼저 끝날 것으로 예측한 엔진, "
-                            "slo_energy: 시간 목표를 지키면서 에너지가 가장 적게 드는 엔진. 뒤의 둘은 모든 엔진의 "
+                            "least_load: 진행 중인 요청이 가장 적은 엔진, "
+                            "fastest_first: 실제로 잰 토큰당 시간이 짧은 엔진부터, earliest_finish: 가장 먼저 끝날 것으로 예측한 엔진, "
+                            "slo_energy: 시간 목표를 지키면서 에너지가 가장 적게 드는 엔진. earliest_finish와 slo_energy는 모든 엔진의 "
                             "비용 프로파일이 필요하고 목표는 --slo-ttft-ms, --slo-tpot-ms입니다. (기본: round_robin)")
     group.add_argument("--slo-class", action="append", default=[], type=slo_class, metavar="NAME=TTFT_MS:TPOT_MS",
                        help="요청 헤더 x-unified-vllm-slo-class로 고르는 시간 목표. '-'는 제한 없음 "

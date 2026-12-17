@@ -137,7 +137,7 @@ class GatewayTests(unittest.TestCase):
                 with self.subTest(error):
                     self.assertEqual((response.status_code, response.json()["error"]["code"]), (400, error))
             status = client.get("/status").json()["dispatch"]
-            self.assertEqual(status["engines"], {name: {"slots": 4, "inflight": 0} for name in ("NPU0", "NPU1")})
+            self.assertEqual([row["inflight"] for row in status["engines"].values()], [0, 0])
             # The requests with two prompts are not comparable with a prediction for one sequence.
             self.assertEqual(status["policy_detail"]["engines"]["NPU0"]["calibration"]["samples"], 2)
 

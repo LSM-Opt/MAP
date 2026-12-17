@@ -9,6 +9,8 @@ When several engines have room, the policy chooses:
 
 - ``round_robin``: each in turn
 - ``least_load``: the one with the fewest sequences in progress, equal ones in turn
+- ``fastest_first``: one of the engines with the shortest measured time per output token. A slower
+  one is used when the faster ones are full
 - a policy object (policy.ProfilePolicy): the best one by predicted time or energy
 
 Each choice is kept with its reason and, at the end of the request, with what was measured.
@@ -20,6 +22,7 @@ from dataclasses import dataclass, field
 import json
 import logging
 import math
+import statistics
 import time
 
 from hetero_runtime.errors import UnifiedVLLMError
@@ -27,7 +30,7 @@ from hetero_runtime.online import engine_slots
 
 logger = logging.getLogger(__name__)
 
-POLICIES = ("round_robin", "least_load")
+POLICIES = ("round_robin", "least_load", "fastest_first")
 # For an engine that does not say how many sequences it runs: the usual max_num_seqs of vLLM.
 DEFAULT_SLOTS = 256
 # A waiting request looks at its deadline, its client and the state of the engines at least
@@ -35,6 +38,13 @@ DEFAULT_SLOTS = 256
 POLL_SECONDS = 1.0
 # Finished requests kept for /scheduler/decisions.
 HISTORY = 200
+# The pace of an engine is the median seconds per output token of its last PACE_WINDOW requests,
+# which a single slow one does not change. With fewer than PACE_MIN_SAMPLES it is unknown and the
+# engine counts as fast, so that it gets measured. Engines whose pace is at most PACE_TIER times
+# the best one take turns: equal boards differ a little from each other.
+PACE_WINDOW = 16
+PACE_MIN_SAMPLES = 8
+PACE_TIER = 1.25
 
 
 class DispatchError(Exception):
@@ -90,6 +100,7 @@ class Dispatcher:
         self.max_queue = max_queue
         self.slots = {engine.spec.logical: slots_of(engine) for engine in runtime.engines}
         self.inflight = dict.fromkeys(self.slots, 0)
+        self._paces = {logical: collections.deque(maxlen=PACE_WINDOW) for logical in self.slots}
         self.dispatched_total = 0
         self.queued_total = 0
         self.rejected = collections.Counter()
@@ -102,6 +113,11 @@ class Dispatcher:
 
     def room(self, engine):
         return self.limit(engine) - self.inflight[engine.spec.logical]
+
+    def pace(self, logical):
+        """Measured seconds per output token, or None while there are too few samples."""
+        samples = self._paces[logical]
+        return statistics.median(samples) if len(samples) >= PACE_MIN_SAMPLES else None
 
     def _reject(self, message, code, status=503):
         self.rejected[code] += 1
@@ -199,14 +215,21 @@ class Dispatcher:
         """One of the engines with room, and why."""
         if self.predictor is not None:
             return self.predictor.choose(available, request, now)
-        reason = "next_in_turn"
+        reason, details = "next_in_turn", {}
         if self.policy == "least_load":
             fewest = min(self.inflight[engine.spec.logical] for engine in available)
             available = [engine for engine in available if self.inflight[engine.spec.logical] == fewest]
             reason = "fewest_in_progress"
+        elif self.policy == "fastest_first":
+            paces = {engine.spec.logical: self.pace(engine.spec.logical) for engine in available}
+            best = min((pace for pace in paces.values() if pace is not None), default=math.inf)
+            fast = [engine for engine in available
+                    if paces[engine.spec.logical] is None or paces[engine.spec.logical] <= best * PACE_TIER]
+            reason = "similar_pace" if len(fast) == len(available) else "fastest_with_room"
+            available, details = fast, {"s_per_token": paces}
         engine = self.runtime.select(available)
         return engine, {"reason": reason, "engine": engine.spec.logical,
-                        "candidates": [item.spec.logical for item in available], "inflight": dict(self.inflight)}
+                        "candidates": [item.spec.logical for item in available], "inflight": dict(self.inflight), **details}
 
     def _bind(self, waiter, available):
         now = time.monotonic()
@@ -230,9 +253,11 @@ class Dispatcher:
             return
         lease.released = True
         self.inflight[lease.engine.spec.logical] -= lease.weight
+        # Only a complete request of one sequence says how fast the engine is.
+        comparable = completed and lease.weight == 1 and observed is not None
+        if comparable and observed.get("output_tokens"):
+            self._paces[lease.engine.spec.logical].append(observed["service_s"] / observed["output_tokens"])
         if self.predictor is not None:
-            # Only a complete request of one sequence, as the prediction assumes, says how good it was.
-            comparable = completed and lease.weight == 1
             self.predictor.complete(lease.engine, lease.request["request_id"], time.monotonic(),
                                     observed if comparable else None)
         self._record({"request_id": lease.request.get("request_id"), "engine": lease.engine.spec.logical,
@@ -256,5 +281,6 @@ class Dispatcher:
                 "freeze_depth": self.freeze_depth, "max_queue": self.max_queue,
                 "queue_length": len(self._waiters), "queued_total": self.queued_total,
                 "dispatched_total": self.dispatched_total, "rejected": dict(self.rejected),
-                "engines": {logical: {"slots": self.slots[logical], "inflight": self.inflight[logical]}
+                "engines": {logical: {"slots": self.slots[logical], "inflight": self.inflight[logical],
+                                      "s_per_token": self.pace(logical)}
                             for logical in self.slots}}
