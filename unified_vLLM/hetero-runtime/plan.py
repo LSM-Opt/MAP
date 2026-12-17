@@ -32,6 +32,8 @@ NVIDIA_PD_VERSIONS = {"0.28.0"}
 # The (vllm, vllm-rbln) pair confirmed in the PC3 measurements. Each Rebellions SDK release pins a
 # different vLLM, so other pairs are not blocked and only get an unverified warning.
 REBELLIONS_VERIFIED = {("0.13.0", "0.10.1")}
+# CPU threads of one CA22 engine. The model runs on the board, so a few are enough.
+CA22_HOST_THREADS = "4"
 # Configuration file that optimum-rbln stores in the compiled artifact directory.
 RBLN_CONFIG_FILE = "rbln_config.json"
 
@@ -170,6 +172,9 @@ def rebellions_engine(device, model, args):
         # All measurements used the CPU sampler (0). The vendor default is the RBLN sampler, so 0 is
         # set only when the shell did not choose.
         "VLLM_RBLN_SAMPLER": os.environ.get("VLLM_RBLN_SAMPLER", "0"),
+        # Without a limit every engine spreads its CPU threads over all host cores, so engines that
+        # work at the same time slow each other down. A value set in the shell wins.
+        "OMP_NUM_THREADS": os.environ.get("OMP_NUM_THREADS", CA22_HOST_THREADS),
     }
 
 
