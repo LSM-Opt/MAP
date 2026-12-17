@@ -1,0 +1,177 @@
+"""Gateway queue: a request is given to an engine at the moment that engine has room for it.
+
+Every engine has slots, the number of sequences it runs at once. A request that finds no free slot
+waits here, in arrival order, and goes to the first engine that can take it, so nothing gets stuck
+behind a slow engine. ``freeze_depth`` is how many requests beyond its slots an engine may be given
+in advance: 0 for none, None for no limit, which binds every request on arrival.
+"""
+
+import asyncio
+import collections
+from dataclasses import dataclass
+import logging
+import math
+import time
+
+from hetero_runtime.errors import UnifiedVLLMError
+from hetero_runtime.online import engine_slots
+
+logger = logging.getLogger(__name__)
+
+# For an engine that does not say how many sequences it runs: the usual max_num_seqs of vLLM.
+DEFAULT_SLOTS = 256
+# A waiting request looks at its deadline and at the state of the engines at least this often.
+POLL_SECONDS = 1.0
+
+
+class DispatchError(Exception):
+    """Why a request got no engine. ``code`` is the error code of the API response."""
+
+    def __init__(self, message, code, status=503):
+        super().__init__(message)
+        self.code = code
+        self.status = status
+
+
+@dataclass
+class Lease:
+    """Slots of one engine, held by one request until ``Dispatcher.release``."""
+    engine: object
+    weight: int
+    dispatched_at: float
+    queue_s: float = 0.0
+    released: bool = False
+
+
+@dataclass(eq=False)
+class _Waiter:
+    candidates: list
+    weight: int
+    future: asyncio.Future
+
+
+class Dispatcher:
+    def __init__(self, runtime, *, freeze_depth=0, max_queue=1024):
+        if freeze_depth is not None and (type(freeze_depth) is not int or freeze_depth < 0):
+            raise ValueError("freeze_depth는 0 이상의 정수 또는 None(상한 없음)이어야 합니다.")
+        if type(max_queue) is not int or max_queue < 0:
+            raise ValueError("max_queue는 0 이상의 정수여야 합니다.")
+        self.runtime = runtime
+        self.freeze_depth = freeze_depth
+        self.max_queue = max_queue
+        self.slots = {engine.spec.logical: engine_slots(engine.spec) or DEFAULT_SLOTS for engine in runtime.engines}
+        self.inflight = dict.fromkeys(self.slots, 0)
+        self.dispatched_total = 0
+        self.queued_total = 0
+        self.rejected = collections.Counter()
+        self._waiters = []
+
+    def limit(self, engine):
+        return math.inf if self.freeze_depth is None else self.slots[engine.spec.logical] + self.freeze_depth
+
+    def room(self, engine):
+        return self.limit(engine) - self.inflight[engine.spec.logical]
+
+    def _reject(self, message, code, status=503):
+        self.rejected[code] += 1
+        return DispatchError(message, code, status)
+
+    async def acquire(self, candidates=None, timeout=None, *, weight=1):
+        """Waits for room on one of ``candidates`` (default: all engines) and returns the lease.
+        ``weight`` is the number of sequences the request starts.
+        """
+        started = time.monotonic()
+        candidates = [engine for engine in (self.runtime.engines if candidates is None else candidates)
+                      if self.limit(engine) >= weight]
+        if not candidates:
+            raise self._reject("이 요청이 만드는 시퀀스 수를 한 번에 처리할 엔진이 없습니다.", "no_capable_engine", 400)
+        waiter = _Waiter(candidates, weight, asyncio.get_running_loop().create_future())
+        self._waiters.append(waiter)
+        self.wake()
+        try:
+            if not waiter.future.done():
+                self._check_ready(waiter)
+                if len(self._waiters) > self.max_queue:
+                    raise self._reject(f"대기열이 가득 찼습니다 (max_queue={self.max_queue}).", "queue_full")
+                self.queued_total += 1
+                await self._wait(waiter, math.inf if timeout is None else started + timeout)
+            lease = waiter.future.result()
+        except BaseException:
+            self._leave(waiter)
+            raise
+        lease.queue_s = time.monotonic() - started
+        return lease
+
+    async def _wait(self, waiter, deadline):
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise self._reject("대기열에서 기다리는 동안 시간이 초과되었습니다.", "queue_timeout")
+            done, _ = await asyncio.wait([waiter.future], timeout=min(left, POLL_SECONDS))
+            if not done:
+                self.wake()  # an engine may have recovered without a release
+            if waiter.future.done():
+                return
+            self._check_ready(waiter)
+
+    def _check_ready(self, waiter):
+        if not any(engine.ready() for engine in waiter.candidates):
+            raise self._reject("요청을 처리할 준비된 엔진이 없습니다.", "not_ready")
+
+    def _leave(self, waiter):
+        """Takes a request out of the queue. Slots it was given in the meantime go back."""
+        if waiter in self._waiters:
+            self._waiters.remove(waiter)
+        if not waiter.future.done():
+            waiter.future.cancel()
+        elif not waiter.future.cancelled() and waiter.future.exception() is None:
+            self.release(waiter.future.result())
+        self.wake()  # an engine may have been kept for this request
+
+    def wake(self):
+        """Gives free slots to waiting requests in arrival order. Call it when an engine changed
+        its state. A request whose engines are all full does not hold back a later one that can use
+        another engine.
+        """
+        # One request may need several slots. The engine closest to having them is kept for it, or
+        # later requests would take each slot as it becomes free.
+        kept = set()
+        for waiter in list(self._waiters):
+            ready = [engine for engine in waiter.candidates if engine.ready()]
+            available = [engine for engine in ready
+                         if self.room(engine) >= waiter.weight and engine.spec.logical not in kept]
+            if not available:
+                if ready:
+                    kept.add(max(ready, key=self.room).spec.logical)
+                continue
+            self._waiters.remove(waiter)
+            try:
+                waiter.future.set_result(self._bind(waiter, available))
+            except DispatchError as exc:
+                waiter.future.set_exception(exc)
+            except UnifiedVLLMError as exc:
+                waiter.future.set_exception(self._reject(str(exc), "not_ready"))
+            except Exception as exc:
+                logger.exception("choosing an engine failed")
+                waiter.future.set_exception(self._reject(str(exc), "routing_error", 500))
+
+    def _bind(self, waiter, available):
+        engine = self.runtime.select(available)
+        self.inflight[engine.spec.logical] += waiter.weight
+        self.dispatched_total += 1
+        return Lease(engine, waiter.weight, time.monotonic())
+
+    def release(self, lease):
+        """Returns the slots. Safe to call twice."""
+        if lease.released:
+            return
+        lease.released = True
+        self.inflight[lease.engine.spec.logical] -= lease.weight
+        self.wake()
+
+    def status(self):
+        return {"freeze_depth": self.freeze_depth, "max_queue": self.max_queue,
+                "queue_length": len(self._waiters), "queued_total": self.queued_total,
+                "dispatched_total": self.dispatched_total, "rejected": dict(self.rejected),
+                "engines": {logical: {"slots": self.slots[logical], "inflight": self.inflight[logical]}
+                            for logical in self.slots}}
